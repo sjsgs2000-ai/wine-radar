@@ -1,19 +1,29 @@
-"""Explainable 0-100 Wine Buy Recommendation scoring engine.
+"""Explainable 0-100 Wine Buy Recommendation scoring engine (v3.0).
 
-Transparent 3-pillar breakdown:
-1. 가격 매력도 (최대 60점)
+Transparent 4-pillar breakdown (100점 만점):
+1. 가격 매력도 (최대 50점)
    - 배송·세금 포함 실구매가 ÷ 순수 해외 평균가(비비노/와인서처) 배수 기준:
-       <= 1.00x : 60점 (배송·세금 포함인데도 해외 평균가 이하!)
-       1.25x    : 48점 (한국 직구 기준 매우 저렴)
-       1.50x    : 32점 (일반 직구 적정 가격대)
-       1.85x    : 12점 (시세 대비 다소 비쌈)
+       <= 1.00x : 50점 (배송·세금 포함인데도 해외 평균가 이하!)
+       1.25x    : 40점 (한국 직구 기준 매우 저렴)
+       1.50x    : 27점 (일반 직구 적정 가격대)
+       1.85x    : 10점 (시세 대비 다소 비쌈)
        >= 2.10x :  2점 (가격 메리트 낮음)
-2. 비비노 평가 (최대 30점)
+   - 국내 구입가 대비 20% 이상 저렴한 경우 추가 가산(상한 50점 내)
+2. 비비노 평가 (최대 25점)
    - 평점 + 리뷰 수 베이지안 보정(리뷰 적은 과대평가 방지)
-3. 추가 보너스 (최대 10점 — 억지 기본점수 없음!)
+3. 빈티지 차트 평가 (최대 15점)
+   - 세부 산지 × 빈티지 차트 대조 점수 반영:
+       97+점 (레전드)   : 15.0점
+       94~96점 (그레이트): 13.0~14.5점
+       91~93점 (우수)   : 10.5~12.0점
+       87~90점 (양호)   :  7.5~9.5점
+       <87점  (보통)    :  4.0~6.5점
+       NV / 샴페인      : 10.0점 (중립)
+       차트 미등록      :  8.5점 (중립)
+4. 추가 보너스 (최대 10점 — 억지 기본점수 없음!)
    - 상점 자체 세일 할인율 (최대 5점: 20% 세일 = 5점)
-   - 평론가 점수 보너스 (최대 3점: RP/JS/WS/WE 90+점 보유 시만 부여, 미등록 시 0점)
-   - 추적 직구몰 중 최저가 보너스 (2점: 2개 이상 사이트에 동시 판매 시 최저가)
+   - 평론가 점수 보너스 (최대 3점: RP/JS/WS/WE 88+점 보유 시만 부여)
+   - 추적 직구몰 중 최저가 보너스 (2점: 2개 이상 사이트 동시 판매 시 최저가)
 """
 
 from __future__ import annotations
@@ -30,8 +40,10 @@ class RecommendationResult:
     buy_grade: str  # S | A | B | C
     ws_ratio: float | None
     savings_vs_import_krw: int | None
+    savings_vs_domestic_krw: int | None
     price_score: float
     vivino_score: float
+    vintage_chart_score: float
     critic_deal_score: float
     bonus_detail: dict[str, Any]
     reason: str
@@ -43,40 +55,71 @@ class RecommendationResult:
 def _score_price_value(
     landed_krw: int,
     benchmark_krw: int | None,
+    domestic_krw: int | None = None,
     discount_pct: float = 0.0,
-) -> tuple[float, float | None, int | None, str]:
-    """Return (score_0_to_60, ws_ratio, savings_vs_expected_import_krw, note)."""
+) -> tuple[float, float | None, int | None, int | None, str]:
+    """Return (score_0_to_50, ws_ratio, savings_vs_import, savings_vs_domestic, note)."""
+    savings_domestic = (domestic_krw - landed_krw) if (domestic_krw and domestic_krw > 0 and landed_krw > 0) else None
+
     if not benchmark_krw or benchmark_krw <= 0 or landed_krw <= 0:
-        base = 24.0 + min(12.0, max(0.0, discount_pct) * 0.4)
-        return round(base, 1), None, None, "해외 평균가 매칭 대기(상점 할인율 반영)"
+        # If we have domestic Korean price even without Vivino price, reflect savings vs domestic!
+        if savings_domestic is not None and domestic_krw:
+            save_pct = (savings_domestic / domestic_krw) * 100.0
+            if save_pct >= 35:
+                pts = 42.0
+            elif save_pct >= 20:
+                pts = 35.0
+            elif save_pct >= 10:
+                pts = 28.0
+            elif save_pct >= 0:
+                pts = 22.0
+            else:
+                pts = 14.0
+            sign = f"{savings_domestic:,}원 절약" if savings_domestic >= 0 else f"{abs(savings_domestic):,}원 비쌈"
+            return round(pts, 1), None, None, savings_domestic, f"국내 구입가 대비 {sign} ({save_pct:+.0f}%)"
+        base = 20.0 + min(10.0, max(0.0, discount_pct) * 0.35)
+        return round(base, 1), None, None, savings_domestic, "해외 평균가 매칭 대기(상점 할인율 반영)"
 
     ratio = round(landed_krw / benchmark_krw, 3)
     expected_import_krw = int(round(benchmark_krw * EXPECTED_KR_IMPORT_MULTIPLIER))
     savings = expected_import_krw - landed_krw
 
     if ratio <= 1.00:
-        pts = 60.0
+        pts = 50.0
         note = f"해외 평균가 대비 {ratio:.2f}배 (배송·세금 포함인데도 해외가 이하)"
     elif ratio <= 1.25:
-        pts = 60.0 - (ratio - 1.00) * 48.0  # 1.00->60, 1.25->48
+        pts = 50.0 - (ratio - 1.00) * 40.0  # 1.00->50, 1.25->40
         note = f"해외 평균가 대비 {ratio:.2f}배 (직구 예상가 대비 {savings:,}원 절약)"
     elif ratio <= 1.50:
-        pts = 48.0 - (ratio - 1.25) * 64.0  # 1.25->48, 1.50->32
+        pts = 40.0 - (ratio - 1.25) * 52.0  # 1.25->40, 1.50->27
         note = f"해외 평균가 대비 {ratio:.2f}배 (합리적 직구 가격대)"
     elif ratio <= 1.85:
-        pts = 32.0 - (ratio - 1.50) * 57.1  # 1.50->32, 1.85->12
+        pts = 27.0 - (ratio - 1.50) * 48.6  # 1.50->27, 1.85->10
         note = f"해외 평균가 대비 {ratio:.2f}배 (시세 대비 다소 높음)"
     else:
-        pts = max(2.0, 12.0 - (ratio - 1.85) * 20.0)
+        pts = max(2.0, 10.0 - (ratio - 1.85) * 16.0)
         note = f"해외 평균가 대비 {ratio:.2f}배 (가격 메리트 낮음)"
 
-    return round(max(0.0, min(60.0, pts)), 1), ratio, savings, note
+    # Domestic price verification boost (up to +3 pts within 50 cap when significantly cheaper than KR domestic)
+    if savings_domestic is not None and domestic_krw and domestic_krw > 0:
+        dom_save_pct = (savings_domestic / domestic_krw) * 100.0
+        if dom_save_pct >= 25:
+            pts = min(50.0, pts + 3.0)
+            note += f" · 국내가 대비 {savings_domestic:,}원 절약"
+        elif dom_save_pct >= 12:
+            pts = min(50.0, pts + 1.5)
+            note += f" · 국내가 대비 {savings_domestic:,}원 절약"
+        elif dom_save_pct <= -10:
+            pts = max(2.0, pts - 3.0)
+            note += f" · 국내가보다 {abs(savings_domestic):,}원 비쌈"
+
+    return round(max(0.0, min(50.0, pts)), 1), ratio, savings, savings_domestic, note
 
 
 def _score_vivino(rating: float | None, count: int | None) -> tuple[float, str]:
-    """Return (score_0_to_30, note) using Bayesian confidence weighting."""
+    """Return (score_0_to_25, note) using Bayesian confidence weighting."""
     if not rating or rating <= 0:
-        return 12.0, "비비노 평점 미등록"
+        return 10.0, "비비노 평점 미등록"
 
     n = max(0, int(count or 0))
     m = 35.0
@@ -86,8 +129,8 @@ def _score_vivino(rating: float | None, count: int | None) -> tuple[float, str]:
     else:
         bayesian_rating = rating * 0.85 + prior * 0.15
 
-    pts = ((bayesian_rating - 3.3) / (4.6 - 3.3)) * 30.0
-    pts = round(max(2.0, min(30.0, pts)), 1)
+    pts = ((bayesian_rating - 3.3) / (4.6 - 3.3)) * 25.0
+    pts = round(max(2.0, min(25.0, pts)), 1)
 
     cnt_str = f" ({n:,}명)" if n > 0 else ""
     if rating >= 4.4:
@@ -97,6 +140,34 @@ def _score_vivino(rating: float | None, count: int | None) -> tuple[float, str]:
     else:
         note = f"비비노 ★{rating:.1f}{cnt_str}"
     return pts, note
+
+
+def _score_vintage_chart(
+    vintage_score: int | None,
+    vintage_grade: str | None = None,
+    is_nv: bool = False,
+) -> tuple[float, str]:
+    """Return (score_0_to_15, note) based on regional vintage chart score."""
+    if is_nv or vintage_grade == "NV":
+        return 10.0, "NV 하우스 블렌딩 (중립 10점)"
+    if not vintage_score:
+        return 8.5, "빈티지 차트 미등록 (기본 8.5점)"
+
+    vs = int(vintage_score)
+    if vs >= 97:
+        pts = 15.0
+    elif vs >= 94:
+        pts = 13.0 + (vs - 94) * 0.65
+    elif vs >= 91:
+        pts = 10.5 + (vs - 91) * 0.75
+    elif vs >= 87:
+        pts = 7.5 + (vs - 87) * 0.65
+    else:
+        pts = max(3.5, 7.5 - (87 - vs) * 0.5)
+
+    pts = round(max(3.5, min(15.0, pts)), 1)
+    g_str = vintage_grade or ("그레이트" if vs >= 94 else "우수" if vs >= 91 else "양호")
+    return pts, f"빈티지 차트 {vs}점 ({g_str})"
 
 
 def _score_bonus(
@@ -148,8 +219,12 @@ def evaluate_offer(
     *,
     landed_krw: int,
     benchmark_krw: int | None,
+    domestic_krw: int | None = None,
     vivino_rating: float | None = None,
     vivino_ratings_count: int | None = None,
+    vintage_score: int | None = None,
+    vintage_grade: str | None = None,
+    is_nv: bool = False,
     rp_score: int | None = None,
     js_score: int | None = None,
     ws_critic_score: int | None = None,
@@ -161,8 +236,13 @@ def evaluate_offer(
     in_stock: bool = True,
 ) -> RecommendationResult:
     """Calculate overall 0-100 Buy Score and grade (S/A/B/C)."""
-    price_pts, ws_ratio, savings, price_note = _score_price_value(landed_krw, benchmark_krw, discount_pct)
+    price_pts, ws_ratio, savings, savings_dom, price_note = _score_price_value(
+        landed_krw, benchmark_krw, domestic_krw=domestic_krw, discount_pct=discount_pct
+    )
     vivino_pts, vivino_note = _score_vivino(vivino_rating, vivino_ratings_count)
+    vint_pts, vint_note = _score_vintage_chart(
+        vintage_score, vintage_grade=vintage_grade, is_nv=is_nv
+    )
     bonus_pts, bonus_detail, bonus_note = _score_bonus(
         rp_score=rp_score,
         js_score=js_score,
@@ -174,7 +254,7 @@ def evaluate_offer(
         is_label_damaged=is_label_damaged,
     )
 
-    total = round(min(100.0, price_pts + vivino_pts + bonus_pts), 1)
+    total = round(min(100.0, price_pts + vivino_pts + vint_pts + bonus_pts), 1)
 
     if total >= 80.0:
         grade = "S"
@@ -185,7 +265,7 @@ def evaluate_offer(
     else:
         grade = "C"
 
-    reason_parts = [price_note, vivino_note]
+    reason_parts = [price_note, vivino_note, vint_note]
     if bonus_note:
         reason_parts.append(bonus_note)
     if not in_stock:
@@ -196,8 +276,10 @@ def evaluate_offer(
         buy_grade=grade,
         ws_ratio=ws_ratio,
         savings_vs_import_krw=savings,
+        savings_vs_domestic_krw=savings_dom,
         price_score=price_pts,
         vivino_score=vivino_pts,
+        vintage_chart_score=vint_pts,
         critic_deal_score=bonus_pts,
         bonus_detail=bonus_detail,
         reason=" · ".join(reason_parts),

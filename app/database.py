@@ -32,7 +32,20 @@ CREATE TABLE IF NOT EXISTS wines (
     is_nv INTEGER NOT NULL DEFAULT 0,
     wine_type TEXT NOT NULL DEFAULT 'Unknown',
     region TEXT,
+    sub_region TEXT,
     country TEXT,
+    grapes TEXT,
+    tasting_notes TEXT,
+    aroma_tags_json TEXT,
+    food_pairing TEXT,
+    style_sweetness INTEGER,
+    style_acidity INTEGER,
+    style_body INTEGER,
+    style_tannin INTEGER,
+    vintage_score INTEGER,
+    vintage_grade TEXT,
+    vintage_note TEXT,
+    drink_window TEXT,
     volume_ml INTEGER NOT NULL DEFAULT 750,
     vivino_rating REAL,
     vivino_ratings_count INTEGER,
@@ -48,6 +61,11 @@ CREATE TABLE IF NOT EXISTS wines (
     fair_price_source TEXT,
     fair_price_confidence TEXT,
     benchmark_sources_json TEXT,
+    domestic_price_krw INTEGER,
+    domestic_street_krw INTEGER,
+    domestic_price_source TEXT,
+    domestic_price_url TEXT,
+    domestic_updated_at TEXT,
     rp_score INTEGER,
     js_score INTEGER,
     ws_critic_score INTEGER,
@@ -58,6 +76,7 @@ CREATE TABLE IF NOT EXISTS wines (
 
 CREATE INDEX IF NOT EXISTS idx_wines_key ON wines(wine_key);
 CREATE INDEX IF NOT EXISTS idx_wines_type ON wines(wine_type);
+CREATE INDEX IF NOT EXISTS idx_wines_region ON wines(region);
 
 CREATE TABLE IF NOT EXISTS offers (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -86,6 +105,7 @@ CREATE TABLE IF NOT EXISTS offers (
     benchmark_source TEXT,
     ws_ratio REAL,
     savings_vs_import_krw INTEGER,
+    savings_vs_domestic_krw INTEGER,
     buy_score REAL NOT NULL DEFAULT 0.0,
     buy_grade TEXT NOT NULL DEFAULT 'C',
     score_breakdown_json TEXT,
@@ -116,12 +136,63 @@ CREATE TABLE IF NOT EXISTS price_snapshots (
 
 CREATE INDEX IF NOT EXISTS idx_snapshots_offer ON price_snapshots(offer_id, snapshot_date);
 
+CREATE TABLE IF NOT EXISTS domestic_price_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    wine_id INTEGER NOT NULL,
+    channel_name TEXT NOT NULL,
+    price_krw INTEGER NOT NULL,
+    vintage INTEGER,
+    note TEXT,
+    purchased_at TEXT,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(wine_id) REFERENCES wines(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_domestic_reports_wine ON domestic_price_reports(wine_id, created_at DESC);
+
 CREATE TABLE IF NOT EXISTS wishlist (
     offer_id INTEGER PRIMARY KEY,
     target_krw INTEGER,
     memo TEXT,
     created_at TEXT NOT NULL,
     FOREIGN KEY(offer_id) REFERENCES offers(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    offer_id INTEGER,
+    store_code TEXT NOT NULL,
+    alert_type TEXT NOT NULL,
+    severity TEXT NOT NULL DEFAULT 'normal',
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    old_price_krw INTEGER,
+    new_price_krw INTEGER,
+    price_diff_krw INTEGER,
+    price_diff_pct REAL,
+    is_read INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    FOREIGN KEY(offer_id) REFERENCES offers(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_created ON alerts(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_alerts_unread ON alerts(is_read, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS alert_settings (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    notify_price_drop INTEGER NOT NULL DEFAULT 1,
+    notify_instant_drop INTEGER NOT NULL DEFAULT 1,
+    notify_restock INTEGER NOT NULL DEFAULT 1,
+    notify_target_hit INTEGER NOT NULL DEFAULT 1,
+    min_drop_pct REAL NOT NULL DEFAULT 3.0,
+    min_drop_krw INTEGER NOT NULL DEFAULT 10000,
+    min_new_drop_score REAL NOT NULL DEFAULT 68.0,
+    instant_stores_json TEXT,
+    telegram_bot_token TEXT,
+    telegram_chat_id TEXT,
+    discord_webhook_url TEXT,
+    updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS collection_runs (
@@ -143,6 +214,28 @@ WINE_MIGRATION_COLUMNS = [
     ("fair_price_source", "TEXT"),
     ("fair_price_confidence", "TEXT"),
     ("benchmark_sources_json", "TEXT"),
+    ("sub_region", "TEXT"),
+    ("grapes", "TEXT"),
+    ("tasting_notes", "TEXT"),
+    ("aroma_tags_json", "TEXT"),
+    ("food_pairing", "TEXT"),
+    ("style_sweetness", "INTEGER"),
+    ("style_acidity", "INTEGER"),
+    ("style_body", "INTEGER"),
+    ("style_tannin", "INTEGER"),
+    ("vintage_score", "INTEGER"),
+    ("vintage_grade", "TEXT"),
+    ("vintage_note", "TEXT"),
+    ("drink_window", "TEXT"),
+    ("domestic_price_krw", "INTEGER"),
+    ("domestic_street_krw", "INTEGER"),
+    ("domestic_price_source", "TEXT"),
+    ("domestic_price_url", "TEXT"),
+    ("domestic_updated_at", "TEXT"),
+]
+
+OFFER_MIGRATION_COLUMNS = [
+    ("savings_vs_domestic_krw", "INTEGER"),
 ]
 
 
@@ -153,12 +246,21 @@ def init_db(db_path: Path | None = None) -> Path:
     try:
         conn.executescript(SCHEMA_SQL)
         # Apply additive migrations for existing DB files
-        existing_cols = {
+        existing_wine_cols = {
             row[1] for row in conn.execute("PRAGMA table_info(wines)").fetchall()
         }
         for col_name, col_type in WINE_MIGRATION_COLUMNS:
-            if col_name not in existing_cols:
+            if col_name not in existing_wine_cols:
                 conn.execute(f"ALTER TABLE wines ADD COLUMN {col_name} {col_type}")
+
+        existing_offer_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(offers)").fetchall()
+        }
+        for col_name, col_type in OFFER_MIGRATION_COLUMNS:
+            if col_name not in existing_offer_cols:
+                conn.execute(f"ALTER TABLE offers ADD COLUMN {col_name} {col_type}")
+
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_wines_sub_region ON wines(sub_region)")
         conn.commit()
     finally:
         conn.close()

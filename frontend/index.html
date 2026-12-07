@@ -3,321 +3,345 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>WineRadar — 와인 직구 실구매가 비교 &amp; 구매 추천</title>
-  <meta name="description" content="와인집, wcellar, 다이렉트와인샵, 타운와인 등 일본·유럽 와인 직구 사이트의 배송·세금 포함 실구매가를 매일 수집하고 와인서처 시세와 비비노 평점을 종합해 최적의 구매 와인을 추천합니다." />
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:wght@600;700&family=Noto+Sans+KR:wght@400;500;600;700&family=Noto+Serif+KR:wght@600;700&display=swap" rel="stylesheet" />
+  <title>WineRadar v3 — 와인 직구 · 국내가 비교 · 빈티지 차트 · 실시간 공구 알림</title>
   <link rel="stylesheet" href="/assets/styles.css" />
 </head>
 <body>
-  <header class="site-header">
-    <div class="container header-inner">
+  <header class="topbar">
+    <div class="container topbar-inner">
       <div class="brand">
-        <a href="#deals" class="brand-mark" id="brand-home">
-          <span class="brand-monogram" aria-hidden="true">W</span>
-          <span class="brand-text">
-            <strong>WineRadar</strong>
-            <small>와인 직구 실구매가 · 구매 추천</small>
-          </span>
-        </a>
+        <div class="brand-mark" aria-hidden="true">W</div>
+        <div>
+          <h1 class="brand-title">WineRadar <span class="brand-ver">v3</span></h1>
+          <p class="brand-sub">직구 실구매가 · 국내 구입가 비교 · 빈티지 차트 · 실시간 공구 알림</p>
+        </div>
       </div>
 
-      <nav class="primary-nav" aria-label="주요 메뉴">
-        <button type="button" class="nav-tab is-active" data-tab="deals" id="tab-deals">오늘의 추천</button>
-        <button type="button" class="nav-tab" data-tab="calculator" id="tab-calculator">관부가세 계산기</button>
-        <button type="button" class="nav-tab" data-tab="stores" id="tab-stores">수집 현황</button>
+      <nav class="nav-tabs" role="tablist">
+        <button class="nav-tab active" data-tab="deals" role="tab">추천 와인</button>
+        <button class="nav-tab" data-tab="alerts" role="tab">
+          실시간 알림 <span class="nav-badge hidden" id="nav-alert-badge">0</span>
+        </button>
+        <button class="nav-tab" data-tab="calculator" role="tab">관부가세 계산기</button>
+        <button class="nav-tab" data-tab="stores" role="tab">직구몰 · 수집</button>
       </nav>
 
-      <div class="header-actions">
-        <div class="fx-strip" id="fx-strip" title="실시간 적용 환율">
-          <span>환율 불러오는 중…</span>
-        </div>
-        <button type="button" class="btn btn-primary" id="btn-trigger-collect">
-          <span class="btn-label">최신 수집</span>
+      <div class="topbar-actions">
+        <button id="btn-instant-watch" class="btn btn-outline" title="타운와인·다이렉트와인·굿딜와인 신규 공구/특가 즉시 확인">
+          ⚡ 공구 빠른스캔
+        </button>
+        <button id="btn-collect-now" class="btn btn-primary">
+          <span class="btn-dot"></span>전체 수집
         </button>
       </div>
     </div>
   </header>
 
   <main class="container main-content">
-    <!-- TAB 1: RECOMMENDATIONS & EXPLORER -->
-    <section class="tab-panel is-active" id="panel-deals" aria-labelledby="deals-heading">
-      <div class="editorial-hero">
-        <div class="hero-copy">
-          <h1 id="deals-heading">배송·세금 포함 실구매가로 찾는 오늘의 와인 직구</h1>
-          <p class="hero-sub">
-            10개 일본·유럽·글로벌 직구대행 사이트의 배송·세금 포함 실구매가를 매일 수집해,
-            비비노 시세(지역·세전 보정)와 평점·평론가 점수로 오늘 살 만한 와인을 추천합니다.
-          </p>
-        </div>
-        <div class="kpi-row" id="kpi-row">
-          <article class="kpi-item">
-            <span class="kpi-label">재고 보유 와인</span>
-            <strong class="kpi-value" id="kpi-instock">-</strong>
-          </article>
-          <article class="kpi-item">
-            <span class="kpi-label">S · A급 추천</span>
-            <strong class="kpi-value accent" id="kpi-recommended">-</strong>
-          </article>
-          <article class="kpi-item">
-            <span class="kpi-label">평균 시세 배수</span>
-            <strong class="kpi-value" id="kpi-ratio">-</strong>
-          </article>
-          <article class="kpi-item">
-            <span class="kpi-label">관심 와인</span>
-            <strong class="kpi-value" id="kpi-wishlist">-</strong>
-          </article>
-        </div>
+    <!-- KPI Strip -->
+    <section class="kpi-strip" id="kpi-strip">
+      <div class="kpi-card">
+        <span class="kpi-label">재고 보유 / 전체 수집</span>
+        <strong class="kpi-value" id="kpi-stock">-</strong>
+        <span class="kpi-meta" id="kpi-stock-meta">품절 제외 기준</span>
       </div>
+      <div class="kpi-card accent-burgundy">
+        <span class="kpi-label">S·A 추천 와인</span>
+        <strong class="kpi-value" id="kpi-recommended">-</strong>
+        <span class="kpi-meta" id="kpi-s-grade">S등급 강력추천 포함</span>
+      </div>
+      <div class="kpi-card accent-emerald">
+        <span class="kpi-label">국내가·해외가 비교</span>
+        <strong class="kpi-value" id="kpi-compared">-</strong>
+        <span class="kpi-meta" id="kpi-ratio-meta">평균 해외가 배수</span>
+      </div>
+      <div class="kpi-card accent-gold">
+        <span class="kpi-label">그레이트 빈티지 (94+)</span>
+        <strong class="kpi-value" id="kpi-vintage">-</strong>
+        <span class="kpi-meta" id="kpi-fx-meta">환율 로딩 중…</span>
+      </div>
+    </section>
 
-      <div class="filter-bar" role="region" aria-label="와인 검색 및 필터">
-        <div class="filter-row primary-filters">
-          <div class="search-field">
-            <input type="search" id="filter-search" placeholder="와인명, 생산자, 지역 검색 (예: 뫼르소, 바롤로, 샴페인, Cos...)" />
+    <!-- TAB 1: Recommendations -->
+    <section class="tab-panel active" id="panel-deals">
+      <!-- Filter Console -->
+      <div class="filter-panel">
+        <div class="filter-row primary-row">
+          <div class="search-box">
+            <span class="search-ico" aria-hidden="true">⌕</span>
+            <input id="filter-q" type="text" placeholder="와인명, 생산자, 세부 산지(포이약·뫼르소·바롤로), 품종(피노 누아) 검색…" />
           </div>
 
-          <select id="filter-store" aria-label="직구 사이트">
-            <option value="">전체 사이트 (10곳)</option>
-            <option value="winezip">와인집 (일본 · JPY)</option>
-            <option value="wcellar">wcellar (유럽 · EUR)</option>
-            <option value="directwine">다이렉트와인.샵 (유럽 · EUR)</option>
-            <option value="townwine">타운와인 (홍콩·글로벌 · HKD)</option>
-            <option value="xwine">엑스와인 (유럽 · EUR)</option>
-            <option value="gooddealwine">굿딜와인 (영국·프랑스 · KRW)</option>
-            <option value="selectwine">셀렉트와인 (프랑스 · EUR)</option>
-            <option value="hiddenwine">히든와인 (글로벌 · USD)</option>
-            <option value="bibiwine">비비와인 (유럽 · KRW)</option>
-            <option value="vinolution">비놀루션 (프랑스 · KRW)</option>
+          <select id="filter-store" aria-label="직구몰 선택">
+            <option value="">전체 직구몰 (10개)</option>
           </select>
 
-          <select id="filter-origin" aria-label="발송 권역">
-            <option value="">전체 권역</option>
-            <option value="JP">일본 발송</option>
-            <option value="EU">유럽 발송</option>
-            <option value="HK_GLOBAL">홍콩·글로벌 공구</option>
+          <select id="filter-region" aria-label="산지 선택">
+            <option value="">전체 산지</option>
           </select>
 
-          <select id="filter-budget" aria-label="가격대">
-            <option value="">전체 가격대</option>
-            <option value="0-100000">10만원 이하</option>
-            <option value="100000-250000">10만 ~ 25만원</option>
-            <option value="250000-500000">25만 ~ 50만원</option>
-            <option value="500000-99999999">50만원 이상</option>
+          <select id="filter-subregion" aria-label="세부 산지 선택">
+            <option value="">전체 세부 산지</option>
           </select>
 
-          <select id="filter-vivino" aria-label="최소 비비노 평점">
-            <option value="">비비노 전체</option>
-            <option value="4.0">★ 4.0 이상</option>
-            <option value="4.2">★ 4.2 이상</option>
-            <option value="4.4">★ 4.4 이상</option>
+          <select id="filter-type" aria-label="와인 타입">
+            <option value="">전체 타입</option>
+            <option value="Red">레드 (Red)</option>
+            <option value="White">화이트 (White)</option>
+            <option value="Sparkling">샴페인·스파클링</option>
+            <option value="Rose">로제 (Rosé)</option>
+            <option value="Dessert">디저트·주정강화</option>
           </select>
 
           <select id="filter-sort" aria-label="정렬 기준">
             <option value="buy_score">종합 추천점수순</option>
-            <option value="ws_ratio">글로벌 시세 가성비순</option>
+            <option value="domestic_savings">국내가 대비 절약액순</option>
+            <option value="ws_ratio">해외가 대비 최저배수순</option>
+            <option value="vintage_score">빈티지 차트 고득점순</option>
             <option value="vivino">비비노 평점순</option>
             <option value="price_asc">실구매가 낮은순</option>
             <option value="price_desc">실구매가 높은순</option>
             <option value="discount">상점 할인율순</option>
+            <option value="newest">최신 업로드순</option>
           </select>
         </div>
 
-        <div class="filter-row secondary-filters">
-          <div class="type-chips" id="type-chips" role="group" aria-label="와인 타입">
-            <button type="button" class="chip is-active" data-type="">전체</button>
-            <button type="button" class="chip" data-type="Red">레드</button>
-            <button type="button" class="chip" data-type="White">화이트</button>
-            <button type="button" class="chip" data-type="Sparkling">샴페인·스파클링</button>
-            <button type="button" class="chip" data-type="Rose">로제</button>
-            <button type="button" class="chip" data-type="Dessert">디저트</button>
+        <div class="filter-row chips-row">
+          <div class="chip-group">
+            <label class="toggle-pill active" id="pill-instock">
+              <input type="checkbox" id="filter-instock" checked />
+              <span>품절 와인 제외</span>
+            </label>
+            <label class="toggle-pill" id="pill-instant">
+              <input type="checkbox" id="filter-instant" />
+              <span>⚡ 즉시구매·공구만</span>
+            </label>
+            <label class="toggle-pill" id="pill-vintage94">
+              <input type="checkbox" id="filter-vintage94" />
+              <span>🏆 그레이트 빈티지 94+</span>
+            </label>
+            <label class="toggle-pill" id="pill-domestic">
+              <input type="checkbox" id="filter-domestic" />
+              <span>🇰🇷 국내가 비교 가능</span>
+            </label>
+            <label class="toggle-pill" id="pill-benchmarked">
+              <input type="checkbox" id="filter-benchmarked" />
+              <span>🌐 해외가 매칭 완료</span>
+            </label>
+            <label class="toggle-pill" id="pill-wishlist">
+              <input type="checkbox" id="filter-wishlist" />
+              <span>★ 관심와인</span>
+            </label>
           </div>
 
-          <div class="toggle-group">
-            <label class="checkbox-label">
-              <input type="checkbox" id="filter-instock" checked />
-              <span>구매 가능만</span>
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" id="filter-benchmarked" />
-              <span>시세 비교 완료만</span>
-            </label>
-            <label class="checkbox-label">
-              <input type="checkbox" id="filter-wishlist" />
-              <span>관심 와인만</span>
-            </label>
+          <div class="inline-filters">
+            <select id="filter-grade" aria-label="추천 등급">
+              <option value="">전체 등급</option>
+              <option value="S">S등급 (80+)</option>
+              <option value="A">A등급 (65+)</option>
+              <option value="B">B등급 (48+)</option>
+              <option value="C">C등급</option>
+            </select>
+            <select id="filter-max-price" aria-label="최대 가격">
+              <option value="">가격 제한 없음</option>
+              <option value="80000">8만원 이하</option>
+              <option value="150000">15만원 이하</option>
+              <option value="300000">30만원 이하</option>
+              <option value="600000">60만원 이하</option>
+            </select>
+            <button id="btn-reset-filters" class="btn-link">필터 초기화</button>
           </div>
         </div>
       </div>
 
-      <div class="results-meta">
-        <p id="results-summary">와인 목록을 불러오는 중입니다…</p>
-        <p class="score-legend">
-          <span class="grade-dot grade-S">S</span> 78+ 강력추천 ·
-          <span class="grade-dot grade-A">A</span> 64+ 추천 ·
-          <span class="grade-dot grade-B">B</span> 48+ 관심 ·
-          <span class="grade-dot grade-C">C</span> 관망
-        </p>
+      <!-- Result Meta -->
+      <div class="results-bar">
+        <div class="results-count" id="results-count">로딩 중…</div>
+        <div class="score-legend">
+          <span>점수 기준 (100점):</span>
+          <b>가격 50</b> · <b>비비노 25</b> · <b>빈티지차트 15</b> · <b>보너스 10</b>
+        </div>
       </div>
 
+      <!-- Wine Grid -->
       <div class="wine-grid" id="wine-grid"></div>
 
-      <div class="pagination-bar" id="pagination-bar" hidden>
-        <button type="button" class="btn btn-outline" id="btn-load-more">더 보기</button>
-      </div>
+      <!-- Pagination -->
+      <div class="pagination" id="pagination"></div>
     </section>
 
-    <!-- TAB 2: KOREAN WINE IMPORT TAX & LANDED COST CALCULATOR -->
-    <section class="tab-panel" id="panel-calculator" aria-labelledby="calc-heading">
-      <div class="section-header">
-        <h2 id="calc-heading">한국 자가소비 와인 직구 관부가세 · 실구매가 계산기</h2>
-        <p>관세청 수입통관 기준(미화 $150·1L 이하 1병 소액면세, FTA 관세 면제, 주세 30%·교육세 10%·부가세 10%)을 자동 반영합니다.</p>
-      </div>
-
-      <div class="calc-layout">
-        <form class="surface-card calc-form" id="tax-calc-form">
-          <div class="form-grid">
-            <div class="field full">
-              <label for="calc-mode">결제 방식</label>
-              <select id="calc-mode">
-                <option value="ex_tax">일반 해외직구 / 배대지 (관부가세·배송비 별도)</option>
-                <option value="ddp">직구대행 DDP 사이트 (판매가에 세금·해외배송 포함)</option>
-              </select>
+    <!-- TAB 2: Real-Time Alerts -->
+    <section class="tab-panel" id="panel-alerts">
+      <div class="alerts-layout">
+        <div class="alerts-feed-col">
+          <div class="section-head">
+            <div>
+              <h2>실시간 가격 변동 · 공구 업로드 알림</h2>
+              <p class="muted">타운와인 신규 공구 오픈, 가격 인하, 품절 재입고, 관심와인 목표가 도달을 자동 감지합니다.</p>
             </div>
-
-            <div class="field">
-              <label for="calc-currency">결제 통화</label>
-              <select id="calc-currency">
-                <option value="EUR">EUR (€ · 유럽)</option>
-                <option value="USD">USD ($ · 미국)</option>
-                <option value="JPY">JPY (¥ · 일본)</option>
-                <option value="HKD">HKD (HK$ · 홍콩)</option>
-                <option value="GBP">GBP (£ · 영국)</option>
-                <option value="KRW">KRW (₩ · 원화)</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="calc-price">병당 상품가 (외화)</label>
-              <input type="number" id="calc-price" value="95" min="1" step="0.01" required />
-            </div>
-
-            <div class="field">
-              <label for="calc-bottles">구매 병 수</label>
-              <input type="number" id="calc-bottles" value="1" min="1" max="24" required />
-            </div>
-
-            <div class="field">
-              <label for="calc-volume">병당 용량 (ml)</label>
-              <select id="calc-volume">
-                <option value="750" selected>750 ml (일반 보틀)</option>
-                <option value="1500">1,500 ml (매그넘)</option>
-                <option value="375">375 ml (하프 보틀)</option>
-              </select>
-            </div>
-
-            <div class="field">
-              <label for="calc-intl-ship">국제 배송비 총액 (외화)</label>
-              <input type="number" id="calc-intl-ship" value="25" min="0" step="0.5" />
-            </div>
-
-            <div class="field">
-              <label for="calc-dom-ship">국내 추가 택배비 (원)</label>
-              <input type="number" id="calc-dom-ship" value="0" min="0" step="500" />
-            </div>
-
-            <div class="field">
-              <label for="calc-card-fee">해외카드 수수료 (%)</label>
-              <input type="number" id="calc-card-fee" value="1.0" min="0" max="5" step="0.1" />
-            </div>
-
-            <div class="field checkbox-field">
-              <label class="checkbox-label">
-                <input type="checkbox" id="calc-fta" checked />
-                <span>FTA 원산지 증명 적용 (EU·미국·칠레 등 관세 15% 면제)</span>
-              </label>
-            </div>
-
-            <hr class="form-divider full" />
-
-            <div class="field">
-              <label for="calc-ws-usd">와인서처 평균가 (USD, 선택)</label>
-              <input type="number" id="calc-ws-usd" placeholder="예: 120" min="1" step="0.5" />
-            </div>
-
-            <div class="field">
-              <label for="calc-vivino">비비노 평점 (선택)</label>
-              <input type="number" id="calc-vivino" placeholder="예: 4.3" min="1" max="5" step="0.1" />
+            <div class="head-actions">
+              <button class="btn btn-outline" id="btn-alerts-scan">⚡ 공구 즉시 확인</button>
+              <button class="btn btn-subtle" id="btn-alerts-read-all">모두 읽음</button>
             </div>
           </div>
 
-          <button type="submit" class="btn btn-primary full-width" id="btn-calc-submit">실구매가 및 세액 계산하기</button>
-        </form>
+          <div class="alert-filter-pills">
+            <button class="pill-btn active" data-alert-type="">전체</button>
+            <button class="pill-btn" data-alert-type="instant_drop">⚡ 신규 공구·즉시구매</button>
+            <button class="pill-btn" data-alert-type="price_drop">📉 가격 인하</button>
+            <button class="pill-btn" data-alert-type="restock">🔄 재입고</button>
+            <button class="pill-btn" data-alert-type="target_hit">🎯 목표가 도달</button>
+          </div>
 
-        <div class="surface-card calc-result" id="calc-result">
-          <div class="calc-empty">좌측에 가격 정보를 입력하면 세목별 예상 세액과 병당 최종 실구매가가 표시됩니다.</div>
+          <div class="alerts-list" id="alerts-list">
+            <div class="empty-state">아직 기록된 알림이 없습니다. 수집 또는 공구 빠른스캔 시 가격 변동·신규 업로드가 자동으로 쌓입니다.</div>
+          </div>
+        </div>
+
+        <aside class="alerts-settings-col">
+          <div class="panel-card">
+            <h3>무료 푸시 알림 설정</h3>
+            <p class="muted small">유료 API 없이 텔레그램 봇 또는 디스코드 웹훅으로 즉시 알림을 받을 수 있습니다.</p>
+
+            <form id="alert-settings-form" class="form-stack">
+              <label class="check-row"><input type="checkbox" id="as-enabled" checked /> 알림 기능 활성화</label>
+              <label class="check-row"><input type="checkbox" id="as-instant" checked /> 타운와인 등 즉시구매·공구 신규 오픈 알림</label>
+              <label class="check-row"><input type="checkbox" id="as-drop" checked /> 가격 인하 알림</label>
+              <label class="check-row"><input type="checkbox" id="as-restock" checked /> 품절 재입고 알림</label>
+              <label class="check-row"><input type="checkbox" id="as-target" checked /> 관심와인 목표가 도달 알림</label>
+
+              <div class="form-grid-2">
+                <label class="field">
+                  <span>최소 인하율 (%)</span>
+                  <input type="number" id="as-min-pct" step="0.5" min="1" max="50" value="3.0" />
+                </label>
+                <label class="field">
+                  <span>최소 인하액 (원)</span>
+                  <input type="number" id="as-min-krw" step="1000" min="1000" value="10000" />
+                </label>
+              </div>
+
+              <hr class="divider" />
+              <label class="field">
+                <span>텔레그램 Bot Token (선택)</span>
+                <input type="password" id="as-tg-token" placeholder="123456:ABC-DEF..." autocomplete="off" />
+              </label>
+              <label class="field">
+                <span>텔레그램 Chat ID (선택)</span>
+                <input type="text" id="as-tg-chat" placeholder="예: 987654321" />
+              </label>
+              <label class="field">
+                <span>디스코드 Webhook URL (선택)</span>
+                <input type="url" id="as-discord" placeholder="https://discord.com/api/webhooks/..." />
+              </label>
+
+              <div class="form-actions">
+                <button type="submit" class="btn btn-primary">설정 저장</button>
+                <button type="button" class="btn btn-outline" id="btn-test-alert">테스트 발송</button>
+              </div>
+              <div class="form-status" id="alert-settings-status"></div>
+            </form>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 3: Tax Calculator -->
+    <section class="tab-panel" id="panel-calculator">
+      <div class="calc-layout">
+        <div class="panel-card">
+          <h2>한국 와인 자가소비 직구 관부가세 계산기</h2>
+          <p class="muted small">USD $150 이하 &amp; 1병(1L 이하) 소액면세(관세·부가세 0%, 주세 30% + 교육세 3%) 및 FTA 원산지 관세 0% 자동 반영</p>
+          <form id="tax-calc-form" class="form-stack">
+            <div class="form-grid-2">
+              <label class="field">
+                <span>상품 외화 가격</span>
+                <input type="number" id="calc-price" step="0.01" value="85" required />
+              </label>
+              <label class="field">
+                <span>통화</span>
+                <select id="calc-currency">
+                  <option value="EUR">EUR (유로)</option>
+                  <option value="USD">USD (달러)</option>
+                  <option value="JPY">JPY (엔)</option>
+                  <option value="HKD">HKD (홍콩달러)</option>
+                  <option value="GBP">GBP (파운드)</option>
+                  <option value="KRW">KRW (원화)</option>
+                </select>
+              </label>
+            </div>
+            <div class="form-grid-3">
+              <label class="field">
+                <span>병 수</span>
+                <input type="number" id="calc-bottles" min="1" max="24" value="1" />
+              </label>
+              <label class="field">
+                <span>병당 용량 (ml)</span>
+                <select id="calc-vol">
+                  <option value="750" selected>750ml (스탠다드)</option>
+                  <option value="375">375ml (하프)</option>
+                  <option value="1500">1500ml (매그넘)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>국제배송비 (외화)</span>
+                <input type="number" id="calc-ship" step="0.5" value="25" />
+              </label>
+            </div>
+            <div class="form-grid-2">
+              <label class="field">
+                <span>가격 방식</span>
+                <select id="calc-mode">
+                  <option value="ex_tax">일반 해외직구 (세금 별도)</option>
+                  <option value="ddp">직구대행 DDP (세금·배송 포함가)</option>
+                </select>
+              </label>
+              <label class="field">
+                <span>비비노/와인서처 해외가 (USD, 선택)</span>
+                <input type="number" id="calc-ws" step="0.5" placeholder="예: 110" />
+              </label>
+            </div>
+            <label class="check-row">
+              <input type="checkbox" id="calc-fta" checked /> FTA 원산지 증명 적용 (EU·미국·칠레 등 관세 0%)
+            </label>
+            <button type="submit" class="btn btn-primary">실구매가 계산하기</button>
+          </form>
+        </div>
+
+        <div class="panel-card" id="calc-result-card">
+          <h3>계산 결과</h3>
+          <div id="calc-result-body" class="muted">왼쪽 정보를 입력하고 계산 버튼을 눌러주세요.</div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: STORES & DAILY COLLECTION CONSOLE -->
-    <section class="tab-panel" id="panel-stores" aria-labelledby="stores-heading">
-      <div class="section-header row-between">
+    <!-- TAB 4: Stores & Collection Runs -->
+    <section class="tab-panel" id="panel-stores">
+      <div class="section-head">
         <div>
-          <h2 id="stores-heading">직구 사이트별 수집 현황 &amp; 일일 스케줄러</h2>
-          <p id="schedule-subtitle">매일 오전 08:00(KST) 자동 수집이 설정되어 있습니다.</p>
-        </div>
-        <div class="action-inline">
-          <button type="button" class="btn btn-primary" id="btn-run-full-collect">전체 사이트 즉시 수집</button>
+          <h2>연동 직구몰 (10개) 및 수집 이력</h2>
+          <p class="muted">매일 08:00 KST 자동 전체 수집 + 타운와인·다이렉트와인·굿딜와인 30분 주기 공구 모니터링</p>
         </div>
       </div>
-
       <div class="stores-grid" id="stores-grid"></div>
-
-      <div class="surface-card runs-panel">
-        <div class="panel-head">
-          <h3>최근 수집 실행 이력</h3>
-          <span class="api-badge" id="ws-api-status">와인서처 API 상태 확인 중</span>
-        </div>
-        <div class="table-wrap">
-          <table class="data-table">
-            <thead>
-              <tr>
-                <th>실행 시각</th>
-                <th>유형</th>
-                <th>상태</th>
-                <th>수집 상품</th>
-                <th>평점·시세 보강</th>
-                <th>대상 사이트</th>
-              </tr>
-            </thead>
-            <tbody id="runs-tbody">
-              <tr><td colspan="6" class="muted">이력을 불러오는 중…</td></tr>
-            </tbody>
-          </table>
-        </div>
+      <div class="panel-card mt-20">
+        <h3>최근 수집 실행 로그</h3>
+        <div id="runs-table-wrap"></div>
       </div>
     </section>
   </main>
 
-  <!-- DETAIL MODAL -->
-  <div class="modal-backdrop" id="detail-modal" hidden role="dialog" aria-modal="true" aria-labelledby="modal-title">
+  <!-- Rich Wine Detail Modal (Asommguide / Dotori Wine + Direct-Import Upgrade) -->
+  <div class="modal-backdrop hidden" id="wine-modal" role="dialog" aria-modal="true">
     <div class="modal-sheet">
-      <button type="button" class="modal-close" id="btn-modal-close" aria-label="닫기">&times;</button>
+      <button class="modal-close" id="modal-close" aria-label="닫기">✕</button>
       <div id="modal-body"></div>
     </div>
   </div>
 
-  <!-- TOAST -->
-  <div class="toast-region" id="toast-region" aria-live="polite"></div>
+  <!-- Toast -->
+  <div class="toast hidden" id="toast"></div>
 
-  <footer class="site-footer">
-    <div class="container footer-inner">
-      <p><strong>WineRadar</strong> · 일본·유럽·글로벌 와인 직구 실구매가 추적 및 구매 추천</p>
-      <p class="muted">환율 및 카드사 수수료에 따라 실제 청구액은 소폭 차이가 있을 수 있습니다. 음주는 19세 이상 성인만 가능합니다.</p>
-    </div>
-  </footer>
-
-  <script type="module" src="/assets/app.js"></script>
+  <script src="/assets/app.js"></script>
 </body>
 </html>

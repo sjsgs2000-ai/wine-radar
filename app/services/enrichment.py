@@ -75,7 +75,21 @@ class EnrichmentData:
     ws_critic_score: int | None = None
     we_score: int | None = None
     region: str | None = None
+    sub_region: str | None = None
     country: str | None = None
+    grapes: str | None = None
+    tasting_notes: str | None = None
+    aroma_tags: list[str] = field(default_factory=list)
+    food_pairing: str | None = None
+    style_sweetness: int | None = None
+    style_acidity: int | None = None
+    style_body: int | None = None
+    style_tannin: int | None = None
+    image_url: str | None = None
+    domestic_price_krw: int | None = None
+    domestic_street_krw: int | None = None
+    domestic_price_source: str | None = None
+    domestic_price_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -462,6 +476,22 @@ async def fetch_vivino_enrichment(
     if country_obj.get("name"):
         data.country = str(country_obj["name"])
 
+    # Extract Vivino grapes, bottle thumbnail, and style notes
+    style_obj = wine_obj.get("style") or {}
+    raw_grapes = style_obj.get("grapes") or []
+    if isinstance(raw_grapes, list) and raw_grapes:
+        grape_names = [str(g.get("name")).strip() for g in raw_grapes if isinstance(g, dict) and g.get("name")]
+        if grape_names:
+            data.grapes = ", ".join(grape_names[:3])
+    style_desc = str(style_obj.get("description") or "").strip()
+    if style_desc and len(style_desc) >= 20:
+        data.tasting_notes = style_desc[:360]
+
+    img_obj = v.get("image") or {}
+    img_loc = str(img_obj.get("location") or "").strip()
+    if img_loc:
+        data.image_url = f"https:{img_loc}" if img_loc.startswith("//") else img_loc
+
     # Extract pure 750ml-normalized Vivino overseas price as-is (no tax/margin distortion)
     usd_price = _extract_normalized_usd_price(best_match, fx_rates)
     quote_obj: ReferenceQuote | None = None
@@ -549,13 +579,22 @@ async def enrich_wine_record(
     vintage: int | None,
     fx_rates: dict[str, float],
     country_hint: str | None = None,
+    korean_name: str | None = None,
 ) -> EnrichmentData:
-    """Run fast Vivino-first enrichment: store-page ratings + Vivino rating & calibrated price."""
+    """Run 100% free enrichment: store-page ratings + pure Vivino overseas price + Korean domestic price & tasting profile (Wine21)."""
+    from app.services.domestic_prices import fetch_wine21_domestic_info
+
     combined = await extract_store_page_metadata(client, store_code, offer_url)
 
-    await asyncio.sleep(0.25)
-    viv_data, viv_quote = await fetch_vivino_enrichment(
+    await asyncio.sleep(0.20)
+    viv_task = fetch_vivino_enrichment(
         client, english_name, vintage, country_hint, fx_rates
+    )
+    w21_task = fetch_wine21_domestic_info(
+        client, english_name=english_name, korean_name=korean_name
+    )
+    (viv_data, viv_quote), w21_info = await asyncio.gather(
+        viv_task, w21_task, return_exceptions=False
     )
 
     quotes: list[ReferenceQuote] = []
@@ -573,8 +612,42 @@ async def enrich_wine_record(
         combined.region = viv_data.region
     if viv_data.country:
         combined.country = viv_data.country
+    if viv_data.grapes:
+        combined.grapes = viv_data.grapes
+    if viv_data.tasting_notes:
+        combined.tasting_notes = viv_data.tasting_notes
+    if viv_data.image_url:
+        combined.image_url = viv_data.image_url
     if viv_quote:
         quotes.append(viv_quote)
+
+    # Overlay Korean domestic price & Korean tasting metadata from Wine21 (preferred for Korean UX)
+    if w21_info:
+        if w21_info.domestic_price_krw:
+            combined.domestic_price_krw = w21_info.domestic_price_krw
+            combined.domestic_street_krw = w21_info.domestic_street_krw
+            combined.domestic_price_source = w21_info.domestic_source
+            combined.domestic_price_url = w21_info.domestic_url
+        if w21_info.sub_region:
+            combined.sub_region = w21_info.sub_region
+        if w21_info.grapes:
+            combined.grapes = w21_info.grapes
+        if w21_info.tasting_notes:
+            combined.tasting_notes = w21_info.tasting_notes
+        if w21_info.aroma_tags:
+            combined.aroma_tags = w21_info.aroma_tags
+        if w21_info.food_pairing:
+            combined.food_pairing = w21_info.food_pairing
+        if w21_info.style_sweetness:
+            combined.style_sweetness = w21_info.style_sweetness
+        if w21_info.style_acidity:
+            combined.style_acidity = w21_info.style_acidity
+        if w21_info.style_body:
+            combined.style_body = w21_info.style_body
+        if w21_info.style_tannin:
+            combined.style_tannin = w21_info.style_tannin
+        if w21_info.image_url and not combined.image_url:
+            combined.image_url = w21_info.image_url
 
     combined.quotes = quotes
     fair_krw, fair_src, fair_conf = compute_fair_ex_tax_krw(quotes)

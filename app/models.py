@@ -23,11 +23,35 @@ class TaxCalculationRequest(BaseModel):
 class BenchmarkUpdateRequest(BaseModel):
     ws_price_usd: float | None = Field(default=None, gt=0, description="와인서처 글로벌 평균가 (USD, 세전)")
     ws_price_krw: int | None = Field(default=None, gt=0, description="와인서처 평균가 (KRW 직접 입력 시)")
+    domestic_price_krw: int | None = Field(default=None, gt=0, description="국내 소비자가/구입가 (KRW)")
     vivino_rating: float | None = Field(default=None, ge=1.0, le=5.0)
     vivino_ratings_count: int | None = Field(default=None, ge=0)
     rp_score: int | None = Field(default=None, ge=50, le=100)
     js_score: int | None = Field(default=None, ge=50, le=100)
     ws_critic_score: int | None = Field(default=None, ge=50, le=100)
+
+
+class DomesticPriceReportRequest(BaseModel):
+    channel_name: str = Field(..., min_length=1, max_length=60, description="국내 구매처 (예: 코스트코, 와인앤모어, 바틀벙커, 도토리/어쏨 참고)")
+    price_krw: int = Field(..., ge=5000, le=50_000_000, description="국내 실구매가 (원)")
+    vintage: int | None = Field(default=None, ge=1950, le=2026)
+    note: str | None = Field(default=None, max_length=200)
+    purchased_at: str | None = Field(default=None, max_length=30)
+
+
+class AlertSettingsUpdateRequest(BaseModel):
+    enabled: bool | None = None
+    notify_price_drop: bool | None = None
+    notify_instant_drop: bool | None = None
+    notify_restock: bool | None = None
+    notify_target_hit: bool | None = None
+    min_drop_pct: float | None = Field(default=None, ge=0.5, le=50.0)
+    min_drop_krw: int | None = Field(default=None, ge=1000, le=500_000)
+    min_new_drop_score: float | None = Field(default=None, ge=40.0, le=95.0)
+    instant_stores: list[str] | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    discord_webhook_url: str | None = None
 
 
 class CollectRequest(BaseModel):
