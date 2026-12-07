@@ -1,4 +1,4 @@
-"""SQLite database connection management and schema initialization."""
+"""SQLite database connection management, schema initialization, and migrations."""
 
 from __future__ import annotations
 
@@ -39,10 +39,15 @@ CREATE TABLE IF NOT EXISTS wines (
     vivino_url TEXT,
     vivino_price_usd REAL,
     vivino_price_krw INTEGER,
+    vivino_market_country TEXT,
     ws_price_usd REAL,
     ws_price_krw INTEGER,
     ws_score INTEGER,
     ws_source TEXT,
+    fair_price_krw INTEGER,
+    fair_price_source TEXT,
+    fair_price_confidence TEXT,
+    benchmark_sources_json TEXT,
     rp_score INTEGER,
     js_score INTEGER,
     ws_critic_score INTEGER,
@@ -132,6 +137,14 @@ CREATE TABLE IF NOT EXISTS collection_runs (
 );
 """
 
+WINE_MIGRATION_COLUMNS = [
+    ("vivino_market_country", "TEXT"),
+    ("fair_price_krw", "INTEGER"),
+    ("fair_price_source", "TEXT"),
+    ("fair_price_confidence", "TEXT"),
+    ("benchmark_sources_json", "TEXT"),
+]
+
 
 def init_db(db_path: Path | None = None) -> Path:
     path = db_path or DATABASE_PATH
@@ -139,6 +152,13 @@ def init_db(db_path: Path | None = None) -> Path:
     conn = sqlite3.connect(str(path), timeout=30)
     try:
         conn.executescript(SCHEMA_SQL)
+        # Apply additive migrations for existing DB files
+        existing_cols = {
+            row[1] for row in conn.execute("PRAGMA table_info(wines)").fetchall()
+        }
+        for col_name, col_type in WINE_MIGRATION_COLUMNS:
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE wines ADD COLUMN {col_name} {col_type}")
         conn.commit()
     finally:
         conn.close()

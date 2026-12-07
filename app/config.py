@@ -19,13 +19,12 @@ DAILY_COLLECT_MINUTE = int(os.getenv("DAILY_COLLECT_MINUTE", "0"))
 AUTO_SCHEDULE_ENABLED = os.getenv("AUTO_SCHEDULE_ENABLED", "true").lower() in ("1", "true", "yes")
 
 MAX_ITEMS_PER_STORE = int(os.getenv("MAX_ITEMS_PER_STORE", "60"))
-MAX_ENRICH_PER_RUN = int(os.getenv("MAX_ENRICH_PER_RUN", "40"))
+MAX_ENRICH_PER_RUN = int(os.getenv("MAX_ENRICH_PER_RUN", "50"))
 DEFAULT_CARD_FEE_RATE = float(os.getenv("DEFAULT_CARD_FEE_RATE", "0.01"))
-WINESEARCHER_API_KEY = os.getenv("WINESEARCHER_API_KEY", "").strip()
 
 USER_AGENT = (
-    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
 )
 
 
@@ -34,15 +33,16 @@ class StoreConfig:
     code: str
     name: str
     base_url: str
-    platform: str  # shopify | woocommerce
+    platform: str  # shopify | woocommerce | hiddenwine | cafe24 | imweb
     origin_region: str  # JP | EU | HK_GLOBAL
     origin_label: str
-    currency: str  # JPY | EUR | HKD | USD
+    currency: str  # JPY | EUR | HKD | USD | KRW
     pricing_mode: str  # ddp | ex_tax
     domestic_shipping_krw: int = 0
     intl_shipping_per_bottle_fx: float = 0.0
     fta_eligible: bool = True
     notes: str = ""
+    categories: tuple[tuple[str, str], ...] = ()
 
 
 STORES: dict[str, StoreConfig] = {
@@ -56,7 +56,6 @@ STORES: dict[str, StoreConfig] = {
         currency="JPY",
         pricing_mode="ddp",
         domestic_shipping_krw=4000,
-        intl_shipping_per_bottle_fx=0.0,
         fta_eligible=False,
         notes="관부가세·해외배송비 포함(DDP) 판매가 + 국내 택배비 4,000원",
     ),
@@ -69,9 +68,6 @@ STORES: dict[str, StoreConfig] = {
         origin_label="유럽(독일) 발송",
         currency="EUR",
         pricing_mode="ddp",
-        domestic_shipping_krw=0,
-        intl_shipping_per_bottle_fx=0.0,
-        fta_eligible=True,
         notes="와인가 + 국제배송비 + 관세·주세·교육세·부가세 전액 포함(DDP)",
     ),
     "directwine": StoreConfig(
@@ -83,9 +79,6 @@ STORES: dict[str, StoreConfig] = {
         origin_label="유럽(독일) 발송",
         currency="EUR",
         pricing_mode="ddp",
-        domestic_shipping_krw=0,
-        intl_shipping_per_bottle_fx=0.0,
-        fta_eligible=True,
         notes="관부가세·주세·교육세·배송비 포함(DDP) · 비비노/평론가 점수 제공",
     ),
     "townwine": StoreConfig(
@@ -97,9 +90,6 @@ STORES: dict[str, StoreConfig] = {
         origin_label="홍콩·글로벌 공구",
         currency="HKD",
         pricing_mode="ddp",
-        domestic_shipping_krw=0,
-        intl_shipping_per_bottle_fx=0.0,
-        fta_eligible=True,
         notes="컬렉터 공동구매 견적가(HKD) · 미국/프랑스/홍콩 소싱",
     ),
     "xwine": StoreConfig(
@@ -111,9 +101,72 @@ STORES: dict[str, StoreConfig] = {
         origin_label="유럽 발송",
         currency="EUR",
         pricing_mode="ddp",
-        domestic_shipping_krw=0,
-        intl_shipping_per_bottle_fx=0.0,
-        fta_eligible=True,
-        notes="유럽 하이엔드 와인 직구대행(EUR)",
+        notes="유럽 하이엔드 와인 직구대행(EUR · DDP)",
+    ),
+    "gooddealwine": StoreConfig(
+        code="gooddealwine",
+        name="굿딜와인 (GoodDeal)",
+        base_url="https://gooddealwine.store",
+        platform="shopify",
+        origin_region="EU",
+        origin_label="영국·프랑스 발송",
+        currency="KRW",
+        pricing_mode="ddp",
+        notes="관세·주세·교육세·부가세·배송비 전액 포함 원화 결제(DDP)",
+    ),
+    "selectwine": StoreConfig(
+        code="selectwine",
+        name="셀렉트와인 (SELECTWINE)",
+        base_url="https://selectwine.kr",
+        platform="shopify",
+        origin_region="EU",
+        origin_label="프랑스 발송",
+        currency="EUR",
+        pricing_mode="ddp",
+        notes="프랑스 현지 직송 · 세금 및 국제 운송료 포함(DDP)",
+    ),
+    "hiddenwine": StoreConfig(
+        code="hiddenwine",
+        name="히든와인 (Hiddenwine)",
+        base_url="https://hiddenwine.co.kr",
+        platform="hiddenwine",
+        origin_region="HK_GLOBAL",
+        origin_label="글로벌 직구",
+        currency="USD",
+        pricing_mode="ddp",
+        notes="전 세계 프리미엄·희귀 와인 직구 이커머스(USD 결제)",
+    ),
+    "bibiwine": StoreConfig(
+        code="bibiwine",
+        name="비비와인 (Bibiwine)",
+        base_url="https://bibiwine.kr",
+        platform="cafe24",
+        origin_region="EU",
+        origin_label="유럽 발송",
+        currency="KRW",
+        pricing_mode="ddp",
+        notes="배송료 및 통관 세금 전액 대납 포함(원화 DDP · 무료배송)",
+        categories=(
+            ("Red", "/category/%EB%A0%88%EB%93%9C%EC%99%80%EC%9D%B8/61/"),
+            ("White", "/category/%ED%99%94%EC%9D%B4%ED%8A%B8%EC%99%80%EC%9D%B8/62/"),
+            ("Sparkling", "/category/%EC%83%B4%ED%8E%98%EC%9D%B8/28/"),
+            ("GroupBuy", "/category/%EA%B3%B5%EB%8F%99%EA%B5%AC%EB%A7%A4/64/"),
+        ),
+    ),
+    "vinolution": StoreConfig(
+        code="vinolution",
+        name="비놀루션 (Vinolution)",
+        base_url="https://vinolution.co.kr",
+        platform="imweb",
+        origin_region="EU",
+        origin_label="프랑스(파리) 발송",
+        currency="KRW",
+        pricing_mode="ddp",
+        notes="프랑스 현지 직송 · 배송비 및 세금 포함(원화 DDP, 한국 IP 권장)",
+        categories=(
+            ("Red", "/rouge"),
+            ("White", "/88"),
+            ("Sparkling", "/champagne"),
+        ),
     ),
 }

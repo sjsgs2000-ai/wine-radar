@@ -33,6 +33,8 @@ NON_WINE_KEYWORDS = (
     "riedel", "gabriel", "위스키", "스카치", "버번", "꼬냑", "코냑", "브랜디",
     "아르마냑", "칼바도스", "사케", "글라스", "잔", "디캔터", "오프너", "코라빈",
     "테이스팅 박스", "tasting box", "아이스팩", "보관 서비스", "배송비", "스티로폼",
+    "뽑기", "티켓", "럭키박스", "럭키드로우", "lucky draw", "raffle", "ticket",
+    "개인결제", "차액결제", "추가결제", "보관료", "셀러링", "선물포장", "쇼핑백",
 )
 
 PROMO_BRACKET_RE = re.compile(r"\[[^\]]*\]|\(공동구매\)|\(라벨\s*손상\)|\(레이블\s*불량\)|\(OC\)|\(OWC\)", re.I)
@@ -80,7 +82,7 @@ def _contains_korean(text: str) -> bool:
 
 
 def _extract_english_from_body(body_text: str | None) -> str | None:
-    """Extract an English wine title often placed on the first line of Korean product descriptions."""
+    """Extract an English wine title from standalone lines or inline in Korean descriptions."""
     if not body_text:
         return None
     for line in body_text.splitlines():
@@ -89,10 +91,17 @@ def _extract_english_from_body(body_text: str | None) -> str | None:
             continue
         if _contains_korean(line):
             continue
-        # Must look like a Latin wine title
         ascii_letters = sum(1 for c in line if c.isalpha() and ord(c) < 256)
         if ascii_letters >= 8 and not line.lower().startswith(("http", "www.", "notice")):
             return re.sub(r"\s+", " ", line)
+
+    # Inline Latin wine name inside first 300 chars (e.g. "샤또 린치 바쥬 2008 Chateau Lynch-Bages 2008은...")
+    head = body_text[:350]
+    m = re.search(r"([A-ZÀ-ÿ][A-Za-zÀ-ÿ'&.\-]+(?:\s+[A-Za-zÀ-ÿ0-9'&.\-]+){1,8}(?:\s+(?:19|20)\d{2})?)", head)
+    if m:
+        cand = m.group(1).strip(" .,:-")
+        if len(cand) >= 10 and not cand.lower().startswith(("http", "www")):
+            return cand
     return None
 
 

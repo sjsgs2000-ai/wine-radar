@@ -1,4 +1,4 @@
-"""Daily collection, normalization, enrichment, scoring, and snapshotting pipeline."""
+"""Daily collection, normalization, free multi-region enrichment, scoring, and snapshotting pipeline."""
 
 from __future__ import annotations
 
@@ -71,7 +71,6 @@ async def run_collection_pipeline(
             fx_rates = await refresh_fx_rates()
             usd_rate = float(fx_rates.get("USD", 1380.0))
 
-            # Fetch all stores concurrently
             collectors = [(code, get_collector(code)) for code in target_stores]
             results = await asyncio.gather(
                 *(c.fetch_offers(max_items=limit_per_store) for _, c in collectors),
@@ -80,7 +79,7 @@ async def run_collection_pipeline(
 
             total_collected = 0
             per_store_counts: dict[str, int] = {}
-            enrich_candidates: list[tuple[int, str, str, str, int | None]] = []
+            enrich_candidates: list[tuple[int, str, str, str, int | None, str | None]] = []
             seen_enrich_wine_ids: set[int] = set()
             now_iso = _now_iso()
 
@@ -104,9 +103,8 @@ async def run_collection_pipeline(
                         if norm.is_non_wine:
                             continue
 
-                        # Upsert canonical wine
                         existing_wine = conn.execute(
-                            "SELECT id, enriched_at, vivino_rating, ws_price_krw FROM wines WHERE wine_key = ?",
+                            "SELECT id, enriched_at, fair_price_krw FROM wines WHERE wine_key = ?",
                             (norm.wine_key,),
                         ).fetchone()
 
@@ -135,7 +133,10 @@ async def run_collection_pipeline(
                                     wine_id,
                                 ),
                             )
-                            needs_enrich = existing_wine["enriched_at"] is None
+                            needs_enrich = (
+                                existing_wine["enriched_at"] is None
+                                or existing_wine["fair_price_krw"] is None
+                            )
                         else:
                             w_cur = conn.execute(
                                 """
@@ -163,7 +164,6 @@ async def run_collection_pipeline(
                             wine_id = int(w_cur.lastrowid)
                             needs_enrich = True
 
-                        # Calculate landed KRW cost
                         landed = calculate_landed_cost(
                             price_fx=raw.list_price_fx,
                             currency=raw.currency,
@@ -243,14 +243,13 @@ async def run_collection_pipeline(
                         if needs_enrich and wine_id not in seen_enrich_wine_ids and raw.in_stock:
                             seen_enrich_wine_ids.add(wine_id)
                             enrich_candidates.append(
-                                (wine_id, code, raw.url, norm.english_name, norm.vintage)
+                                (wine_id, code, raw.url, norm.english_name, norm.vintage, norm.country)
                             )
 
                         count += 1
                         total_collected += 1
                     per_store_counts[code] = count
 
-            # Prioritize balanced enrichment across all stores
             ordered_candidates = _interleave_by_store(enrich_candidates)[:max_enrich]
             enriched_count = 0
 
@@ -259,10 +258,10 @@ async def run_collection_pipeline(
                     follow_redirects=True,
                     headers={"User-Agent": USER_AGENT},
                 ) as client:
-                    sem = asyncio.Semaphore(3)
+                    sem = asyncio.Semaphore(4)
 
-                    async def _worker(cand: tuple[int, str, str, str, int | None]):
-                        wid, scode, ourl, ename, vint = cand
+                    async def _worker(cand: tuple[int, str, str, str, int | None, str | None]):
+                        wid, scode, ourl, ename, vint, ctry = cand
                         async with sem:
                             data = await enrich_wine_record(
                                 client,
@@ -271,6 +270,7 @@ async def run_collection_pipeline(
                                 english_name=ename,
                                 vintage=vint,
                                 fx_rates=fx_rates,
+                                country_hint=ctry,
                             )
                             return wid, data
 
@@ -289,9 +289,9 @@ async def run_collection_pipeline(
                             if edata.vivino_price_usd
                             else None
                         )
-                        ws_krw = (
-                            int(round(edata.ws_price_usd * usd_rate))
-                            if edata.ws_price_usd
+                        quotes_json = (
+                            json.dumps([q.to_dict() for q in edata.quotes], ensure_ascii=False)
+                            if edata.quotes
                             else None
                         )
                         conn.execute(
@@ -302,10 +302,11 @@ async def run_collection_pipeline(
                                 vivino_url = COALESCE(?, vivino_url),
                                 vivino_price_usd = COALESCE(?, vivino_price_usd),
                                 vivino_price_krw = COALESCE(?, vivino_price_krw),
-                                ws_price_usd = COALESCE(?, ws_price_usd),
-                                ws_price_krw = COALESCE(?, ws_price_krw),
-                                ws_score = COALESCE(?, ws_score),
-                                ws_source = COALESCE(?, ws_source),
+                                vivino_market_country = COALESCE(?, vivino_market_country),
+                                fair_price_krw = COALESCE(?, fair_price_krw),
+                                fair_price_source = COALESCE(?, fair_price_source),
+                                fair_price_confidence = COALESCE(?, fair_price_confidence),
+                                benchmark_sources_json = COALESCE(?, benchmark_sources_json),
                                 rp_score = COALESCE(?, rp_score),
                                 js_score = COALESCE(?, js_score),
                                 ws_critic_score = COALESCE(?, ws_critic_score),
@@ -322,10 +323,11 @@ async def run_collection_pipeline(
                                 edata.vivino_url,
                                 edata.vivino_price_usd,
                                 viv_krw,
-                                edata.ws_price_usd,
-                                ws_krw,
-                                edata.ws_score,
-                                edata.ws_source,
+                                edata.vivino_market_country,
+                                edata.fair_price_krw,
+                                edata.fair_price_source,
+                                edata.fair_price_confidence,
+                                quotes_json,
                                 edata.rp_score,
                                 edata.js_score,
                                 edata.ws_critic_score,
@@ -337,10 +339,9 @@ async def run_collection_pipeline(
                                 wid,
                             ),
                         )
-                        if edata.vivino_rating or edata.vivino_price_usd or edata.ws_price_usd:
+                        if edata.vivino_rating or edata.fair_price_krw:
                             enriched_count += 1
 
-            # Rescore all offers and save today's daily price snapshot
             rescore_all_offers(fx_rates=fx_rates, record_snapshot=True)
 
             finished_at = _now_iso()
@@ -378,12 +379,12 @@ async def run_collection_pipeline(
 
 
 def _interleave_by_store(
-    candidates: list[tuple[int, str, str, str, int | None]]
-) -> list[tuple[int, str, str, str, int | None]]:
-    buckets: dict[str, list[tuple[int, str, str, str, int | None]]] = {}
+    candidates: list[tuple[int, str, str, str, int | None, str | None]]
+) -> list[tuple[int, str, str, str, int | None, str | None]]:
+    buckets: dict[str, list[tuple[int, str, str, str, int | None, str | None]]] = {}
     for c in candidates:
         buckets.setdefault(c[1], []).append(c)
-    out: list[tuple[int, str, str, str, int | None]] = []
+    out: list[tuple[int, str, str, str, int | None, str | None]] = []
     while any(buckets.values()):
         for key in list(buckets.keys()):
             if buckets[key]:
@@ -394,23 +395,25 @@ def _interleave_by_store(
 def rescore_all_offers(
     *, fx_rates: dict[str, float] | None = None, record_snapshot: bool = False
 ) -> int:
-    """Recompute landed KRW, international benchmark comparisons, and Buy Scores for all offers."""
+    """Recompute landed KRW, free multi-region benchmark comparisons, and Buy Scores."""
     rates = fx_rates or get_cached_fx_rates()
     usd_rate = float(rates.get("USD", 1380.0))
     today = _today_kst()
     now_iso = _now_iso()
 
     with get_conn() as conn:
-        # Find lowest landed price per canonical wine_id across stores
-        min_rows = conn.execute(
+        # Cross-store consensus: lowest & median landed price per canonical wine_id
+        peer_rows = conn.execute(
             """
-            SELECT wine_id, MIN(landed_krw) AS min_krw, COUNT(*) AS offer_cnt
+            SELECT wine_id, landed_krw
             FROM offers
             WHERE in_stock = 1
-            GROUP BY wine_id
+            ORDER BY wine_id, landed_krw ASC
             """
         ).fetchall()
-        min_by_wine = {r["wine_id"]: (r["min_krw"], r["offer_cnt"]) for r in min_rows}
+        prices_by_wine: dict[int, list[int]] = {}
+        for pr in peer_rows:
+            prices_by_wine.setdefault(pr["wine_id"], []).append(int(pr["landed_krw"]))
 
         rows = conn.execute(
             """
@@ -418,8 +421,9 @@ def rescore_all_offers(
                 o.id AS offer_id, o.store_code, o.wine_id, o.currency, o.list_price_fx,
                 o.discount_pct, o.in_stock, o.is_label_damaged, o.pricing_mode,
                 w.volume_ml, w.vivino_rating, w.vivino_ratings_count,
-                w.vivino_price_usd, w.vivino_price_krw,
+                w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country,
                 w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
+                w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
                 w.rp_score, w.js_score, w.ws_critic_score, w.we_score
             FROM offers o
             JOIN wines w ON w.id = o.wine_id
@@ -442,30 +446,39 @@ def rescore_all_offers(
                 card_fee_rate=DEFAULT_CARD_FEE_RATE,
             )
 
-            # Determine best international benchmark (priority: manual/API Wine-Searcher -> Vivino global)
+            # Priority:
+            # 1) User manual Wine-Searcher override
+            # 2) Free multi-region calibrated fair ex-tax price (FR/UK/US/Vivino)
+            # 3) Legacy Vivino price fallback
+            # 4) Cross-store Korean direct-import median implied ex-tax (when 2+ stores list same wine)
             benchmark_krw: int | None = None
             benchmark_source: str | None = None
+
+            peer_prices = prices_by_wine.get(r["wine_id"], [])
 
             if r["ws_price_krw"] and int(r["ws_price_krw"]) > 0:
                 benchmark_krw = int(r["ws_price_krw"])
                 benchmark_source = r["ws_source"] or "manual_ws"
             elif r["ws_price_usd"] and float(r["ws_price_usd"]) > 0:
                 benchmark_krw = int(round(float(r["ws_price_usd"]) * usd_rate))
-                benchmark_source = r["ws_source"] or "winesearcher_api"
+                benchmark_source = r["ws_source"] or "manual_ws"
+            elif r["fair_price_krw"] and int(r["fair_price_krw"]) > 0:
+                benchmark_krw = int(r["fair_price_krw"])
+                benchmark_source = r["fair_price_source"] or "free_consensus"
             elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
-                benchmark_krw = int(round(float(r["vivino_price_usd"]) * usd_rate))
-                benchmark_source = "vivino_global"
-            elif r["vivino_price_krw"] and int(r["vivino_price_krw"]) > 0:
-                benchmark_krw = int(r["vivino_price_krw"])
-                benchmark_source = "vivino_global"
+                # Calibrate raw Vivino USD fallback conservatively by 0.85
+                benchmark_krw = int(round(float(r["vivino_price_usd"]) * 0.85 * usd_rate))
+                benchmark_source = "vivino_us"
+            elif len(peer_prices) >= 2:
+                med_landed = peer_prices[len(peer_prices) // 2]
+                benchmark_krw = int(round(med_landed / 1.45))
+                benchmark_source = "kr_stores_consensus"
 
-            # Scale 750ml benchmark if bottle is Magnum / Half
             vol = int(r["volume_ml"] or 750)
-            if benchmark_krw and vol != 750:
+            if benchmark_krw and vol != 750 and benchmark_source != "kr_stores_consensus":
                 benchmark_krw = int(round(benchmark_krw * (vol / 750.0)))
 
-            min_info = min_by_wine.get(r["wine_id"])
-            is_best = bool(min_info and min_info[1] > 1 and landed.total_landed_krw <= min_info[0])
+            is_best = bool(len(peer_prices) > 1 and landed.total_landed_krw <= peer_prices[0])
 
             ev = evaluate_offer(
                 landed_krw=landed.total_landed_krw,

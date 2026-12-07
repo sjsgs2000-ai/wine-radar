@@ -6,7 +6,6 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import json
 import logging
-from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
 
@@ -25,7 +24,6 @@ from app.config import (
     DAILY_COLLECT_MINUTE,
     STORES,
     USER_AGENT,
-    WINESEARCHER_API_KEY,
 )
 from app.database import get_conn, init_db
 from app.models import (
@@ -83,8 +81,8 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="WineRadar — 와인 직구 구매 추천 API",
-    description="일본·유럽·글로벌 와인 직구 사이트의 배송·세금 포함 실구매가를 매일 수집하고 와인서처·비비노 평점으로 추천합니다.",
-    version="1.0.0",
+    description="10개 와인 직구대행 사이트의 배송·세금 포함 실구매가를 매일 무료 수집하고 다중 해외 시세(프랑스·영국·미국·비비노)와 평점으로 추천합니다.",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -122,6 +120,7 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
     for json_col, target_key in (
         ("tax_breakdown_json", "tax_breakdown"),
         ("score_breakdown_json", "score_breakdown"),
+        ("benchmark_sources_json", "benchmark_sources"),
     ):
         raw_json = d.pop(json_col, None)
         if raw_json:
@@ -151,9 +150,10 @@ def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "offers_count": offer_cnt,
+        "stores_configured": len(STORES),
         "scheduler_active": scheduler.running,
         "next_daily_run_kst": next_run,
-        "winesearcher_api_configured": bool(WINESEARCHER_API_KEY),
+        "pricing_engine": "100% Free Multi-Region Consensus (FR/UK/US/Vivino)",
     }
 
 
@@ -202,6 +202,7 @@ def get_summary() -> dict[str, Any]:
                 "code": code,
                 "name": cfg.name,
                 "base_url": cfg.base_url,
+                "platform": cfg.platform,
                 "origin_region": cfg.origin_region,
                 "origin_label": cfg.origin_label,
                 "currency": cfg.currency,
@@ -236,7 +237,7 @@ def get_summary() -> dict[str, Any]:
         "last_run": dict(last_run) if last_run else None,
         "next_daily_run_kst": next_run,
         "daily_schedule_kst": f"{DAILY_COLLECT_HOUR:02d}:{DAILY_COLLECT_MINUTE:02d} KST",
-        "winesearcher_api_configured": bool(WINESEARCHER_API_KEY),
+        "pricing_engine": "100% 무료 다중 해외시세(프랑스·영국·미국·비비노 세전보정 + 직구몰 교차비교)",
     }
 
 
@@ -327,8 +328,10 @@ def list_recommendations(
                 w.canonical_name, w.english_name, w.korean_name, w.producer,
                 w.vintage, w.is_nv, w.wine_type, w.region, w.country, w.volume_ml,
                 w.vivino_rating, w.vivino_ratings_count, w.vivino_url,
-                w.vivino_price_usd, w.vivino_price_krw,
+                w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country,
                 w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
+                w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
+                w.benchmark_sources_json,
                 w.rp_score, w.js_score, w.ws_critic_score, w.we_score,
                 CASE WHEN wl.offer_id IS NOT NULL THEN 1 ELSE 0 END AS is_wishlisted,
                 wl.target_krw AS wishlist_target_krw,
@@ -361,8 +364,10 @@ def get_offer_detail(offer_id: int) -> dict[str, Any]:
                 w.canonical_name, w.english_name, w.korean_name, w.producer,
                 w.vintage, w.is_nv, w.wine_type, w.region, w.country, w.volume_ml,
                 w.vivino_rating, w.vivino_ratings_count, w.vivino_url,
-                w.vivino_price_usd, w.vivino_price_krw,
+                w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country,
                 w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
+                w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
+                w.benchmark_sources_json,
                 w.rp_score, w.js_score, w.ws_critic_score, w.we_score,
                 CASE WHEN wl.offer_id IS NOT NULL THEN 1 ELSE 0 END AS is_wishlisted,
                 wl.target_krw AS wishlist_target_krw,
@@ -466,14 +471,14 @@ def update_wine_benchmark(wine_id: int, body: BenchmarkUpdateRequest) -> dict[st
 
 @app.post("/api/wines/{wine_id}/enrich")
 async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
-    """Run live Vivino & store-page & Wine-Searcher API enrichment for a single wine on demand."""
+    """Run live 100% free multi-region (FR/UK/US/Vivino) enrichment for a single wine."""
     rates = get_cached_fx_rates()
     usd_rate = float(rates.get("USD", 1380.0))
 
     with get_conn() as conn:
         row = conn.execute(
             """
-            SELECT w.id, w.english_name, w.canonical_name, w.vintage, o.store_code, o.url
+            SELECT w.id, w.english_name, w.canonical_name, w.vintage, w.country, o.store_code, o.url
             FROM wines w
             JOIN offers o ON o.wine_id = w.id
             WHERE w.id = ?
@@ -493,11 +498,16 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
             english_name=row["english_name"] or row["canonical_name"],
             vintage=row["vintage"],
             fx_rates=rates,
+            country_hint=row["country"],
         )
 
     now_iso = datetime.now(timezone.utc).isoformat()
     viv_krw = int(round(edata.vivino_price_usd * usd_rate)) if edata.vivino_price_usd else None
-    ws_krw = int(round(edata.ws_price_usd * usd_rate)) if edata.ws_price_usd else None
+    quotes_json = (
+        json.dumps([q.to_dict() for q in edata.quotes], ensure_ascii=False)
+        if edata.quotes
+        else None
+    )
 
     with get_conn() as conn:
         conn.execute(
@@ -508,10 +518,11 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
                 vivino_url = COALESCE(?, vivino_url),
                 vivino_price_usd = COALESCE(?, vivino_price_usd),
                 vivino_price_krw = COALESCE(?, vivino_price_krw),
-                ws_price_usd = COALESCE(?, ws_price_usd),
-                ws_price_krw = COALESCE(?, ws_price_krw),
-                ws_score = COALESCE(?, ws_score),
-                ws_source = COALESCE(?, ws_source),
+                vivino_market_country = COALESCE(?, vivino_market_country),
+                fair_price_krw = COALESCE(?, fair_price_krw),
+                fair_price_source = COALESCE(?, fair_price_source),
+                fair_price_confidence = COALESCE(?, fair_price_confidence),
+                benchmark_sources_json = COALESCE(?, benchmark_sources_json),
                 rp_score = COALESCE(?, rp_score),
                 js_score = COALESCE(?, js_score),
                 ws_critic_score = COALESCE(?, ws_critic_score),
@@ -526,10 +537,11 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
                 edata.vivino_url,
                 edata.vivino_price_usd,
                 viv_krw,
-                edata.ws_price_usd,
-                ws_krw,
-                edata.ws_score,
-                edata.ws_source,
+                edata.vivino_market_country,
+                edata.fair_price_krw,
+                edata.fair_price_source,
+                edata.fair_price_confidence,
+                quotes_json,
                 edata.rp_score,
                 edata.js_score,
                 edata.ws_critic_score,
@@ -546,8 +558,9 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
         "wine_id": wine_id,
         "vivino_rating": edata.vivino_rating,
         "vivino_ratings_count": edata.vivino_ratings_count,
-        "vivino_price_usd": edata.vivino_price_usd,
-        "ws_price_usd": edata.ws_price_usd,
+        "fair_price_krw": edata.fair_price_krw,
+        "fair_price_confidence": edata.fair_price_confidence,
+        "quotes_count": len(edata.quotes),
     }
 
 
@@ -665,7 +678,6 @@ def list_collection_runs(limit: int = Query(default=15, ge=1, le=50)) -> list[di
     return out
 
 
-# Mount static frontend
 FRONTEND_DIR = BASE_DIR / "frontend"
 if FRONTEND_DIR.exists():
     app.mount("/assets", StaticFiles(directory=str(FRONTEND_DIR)), name="assets")
