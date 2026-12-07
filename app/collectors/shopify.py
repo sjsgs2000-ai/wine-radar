@@ -36,17 +36,19 @@ def _safe_float(val: object) -> float | None:
 class ShopifyCollector(BaseCollector):
     """Collects product catalogs via Shopify's public /products.json endpoint."""
 
-    async def fetch_offers(self, max_items: int = 60) -> list[RawOffer]:
+    async def fetch_offers(self, max_items: int = 1000) -> list[RawOffer]:
         offers: list[RawOffer] = []
         page = 1
-        per_page = min(100, max(20, max_items))
+        unlimited = max_items <= 0
+        per_page = 250 if (unlimited or max_items >= 250) else max(50, max_items)
+        max_pages = 40
 
         async with httpx.AsyncClient(
-            timeout=20.0,
+            timeout=25.0,
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         ) as client:
-            while len(offers) < max_items and page <= 10:
+            while (unlimited or len(offers) < max_items) and page <= max_pages:
                 url = f"{self.config.base_url}/products.json?limit={per_page}&page={page}"
                 try:
                     resp = await client.get(url)
@@ -63,14 +65,14 @@ class ShopifyCollector(BaseCollector):
                 for prod in products:
                     parsed = self._parse_product(prod)
                     offers.extend(parsed)
-                    if len(offers) >= max_items:
+                    if not unlimited and len(offers) >= max_items:
                         break
 
                 if len(products) < per_page:
                     break
                 page += 1
 
-        return offers[:max_items]
+        return offers if unlimited else offers[:max_items]
 
     def _parse_product(self, prod: dict) -> list[RawOffer]:
         variants = prod.get("variants") or []

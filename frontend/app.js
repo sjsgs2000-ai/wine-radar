@@ -636,8 +636,8 @@ async function triggerCollection(storeCodes = null) {
       method: "POST",
       body: JSON.stringify({
         stores: storeCodes,
-        max_items_per_store: 40,
-        enrich_limit: 20,
+        max_items_per_store: 1000,
+        enrich_limit: 80,
       }),
     });
     if (res.status === "already_running") {

@@ -18,8 +18,8 @@ DAILY_COLLECT_HOUR = int(os.getenv("DAILY_COLLECT_HOUR", "8"))
 DAILY_COLLECT_MINUTE = int(os.getenv("DAILY_COLLECT_MINUTE", "0"))
 AUTO_SCHEDULE_ENABLED = os.getenv("AUTO_SCHEDULE_ENABLED", "true").lower() in ("1", "true", "yes")
 
-MAX_ITEMS_PER_STORE = int(os.getenv("MAX_ITEMS_PER_STORE", "60"))
-MAX_ENRICH_PER_RUN = int(os.getenv("MAX_ENRICH_PER_RUN", "50"))
+MAX_ITEMS_PER_STORE = int(os.getenv("MAX_ITEMS_PER_STORE", "1000"))
+MAX_ENRICH_PER_RUN = int(os.getenv("MAX_ENRICH_PER_RUN", "120"))
 DEFAULT_CARD_FEE_RATE = float(os.getenv("DEFAULT_CARD_FEE_RATE", "0.01"))
 
 USER_AGENT = (

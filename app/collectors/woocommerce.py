@@ -1,7 +1,8 @@
-"""WooCommerce Store API collector for wcellar.kr."""
+"""WooCommerce Store API collector for wcellar.kr with concurrent pagination."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 
@@ -21,44 +22,63 @@ def _clean_html(raw: str | None) -> str:
 
 
 class WCellarCollector(BaseCollector):
-    """Collects wines from wcellar.kr via WooCommerce public Store API."""
+    """Collects wines from wcellar.kr via WooCommerce public Store API (per_page=20 limit)."""
 
-    async def fetch_offers(self, max_items: int = 60) -> list[RawOffer]:
+    async def fetch_offers(self, max_items: int = 1000) -> list[RawOffer]:
+        unlimited = max_items <= 0
+        per_page = 20
         offers: list[RawOffer] = []
-        page = 1
-        per_page = min(20, max(1, max_items))
-        max_pages = min(25, (max_items // per_page) + 3)
 
         async with httpx.AsyncClient(
-            timeout=20.0,
+            timeout=25.0,
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         ) as client:
-            while len(offers) < max_items and page <= max_pages:
-                url = f"{self.config.base_url}/wp-json/wc/store/v1/products?per_page={per_page}&page={page}"
-                try:
-                    resp = await client.get(url)
-                    resp.raise_for_status()
-                    products = resp.json()
-                except Exception as exc:
-                    logger.warning("[wcellar] page %d fetch error: %s", page, exc)
-                    break
+            first_url = f"{self.config.base_url}/wp-json/wc/store/v1/products?per_page={per_page}&page=1&stock_status=instock"
+            try:
+                resp1 = await client.get(first_url)
+                resp1.raise_for_status()
+                p1_items = resp1.json()
+                total_pages = int(resp1.headers.get("X-WP-TotalPages") or 1)
+            except Exception as exc:
+                logger.warning("[wcellar] page 1 fetch error: %s", exc)
+                return []
 
-                if not isinstance(products, list) or not products:
-                    break
+            if isinstance(p1_items, list):
+                for prod in p1_items:
+                    o = self._parse_product(prod)
+                    if o:
+                        offers.append(o)
 
-                for prod in products:
-                    offer = self._parse_product(prod)
-                    if offer:
-                        offers.append(offer)
-                    if len(offers) >= max_items:
+            # Cap at 100 pages (2,000 bottles) per run if unlimited to keep runtime polite & fast
+            target_pages = min(total_pages, 100 if unlimited else ((max_items // per_page) + 2))
+            if target_pages > 1 and (unlimited or len(offers) < max_items):
+                sem = asyncio.Semaphore(5)
+
+                async def _fetch_page(p: int) -> list[dict]:
+                    async with sem:
+                        url = f"{self.config.base_url}/wp-json/wc/store/v1/products?per_page={per_page}&page={p}&stock_status=instock"
+                        try:
+                            r = await client.get(url)
+                            if r.status_code == 200:
+                                data = r.json()
+                                return data if isinstance(data, list) else []
+                        except Exception as exc:
+                            logger.warning("[wcellar] page %d fetch error: %s", p, exc)
+                        return []
+
+                pages_results = await asyncio.gather(*(_fetch_page(p) for p in range(2, target_pages + 1)))
+                for items in pages_results:
+                    for prod in items:
+                        o = self._parse_product(prod)
+                        if o:
+                            offers.append(o)
+                            if not unlimited and len(offers) >= max_items:
+                                break
+                    if not unlimited and len(offers) >= max_items:
                         break
 
-                if len(products) < per_page:
-                    break
-                page += 1
-
-        return offers[:max_items]
+        return offers if unlimited else offers[:max_items]
 
     def _parse_product(self, prod: dict) -> RawOffer | None:
         prices = prod.get("prices") or {}

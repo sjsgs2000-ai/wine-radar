@@ -1,7 +1,8 @@
-"""Custom REST API collector for hiddenwine.co.kr."""
+"""Custom REST API collector for hiddenwine.co.kr with full concurrent pagination."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 import httpx
@@ -15,44 +16,58 @@ logger = logging.getLogger(__name__)
 class HiddenWineCollector(BaseCollector):
     """Collects wines from hiddenwine.co.kr public /api/products/ JSON endpoint."""
 
-    async def fetch_offers(self, max_items: int = 60) -> list[RawOffer]:
+    async def fetch_offers(self, max_items: int = 1000) -> list[RawOffer]:
+        unlimited = max_items <= 0
         offers: list[RawOffer] = []
-        page = 1
-        page_size = min(48, max(20, max_items))
 
         async with httpx.AsyncClient(
             timeout=20.0,
             follow_redirects=True,
             headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
         ) as client:
-            while len(offers) < max_items and page <= 12:
-                url = f"{self.config.base_url}/api/products/?page={page}&page_size={page_size}"
-                try:
-                    resp = await client.get(url)
-                    resp.raise_for_status()
-                    payload = resp.json()
-                except Exception as exc:
-                    logger.warning("[hiddenwine] page %d fetch error: %s", page, exc)
-                    break
+            try:
+                first_resp = await client.get(f"{self.config.base_url}/api/products/?page=1")
+                first_resp.raise_for_status()
+                first_payload = first_resp.json()
+            except Exception as exc:
+                logger.warning("[hiddenwine] page 1 fetch error: %s", exc)
+                return []
 
-                products = payload.get("products") or []
-                if not products:
-                    break
+            pag = first_payload.get("pagination") or {}
+            page_count = int(pag.get("pageCount") or pag.get("totalPages") or 1)
+            page_size = int(pag.get("pageSize") or 20)
+            max_pages = page_count if unlimited else min(page_count, (max_items // max(1, page_size)) + 2)
 
-                for prod in products:
-                    offer = self._parse_product(prod)
-                    if offer:
-                        offers.append(offer)
-                    if len(offers) >= max_items:
+            for prod in first_payload.get("products") or []:
+                offer = self._parse_product(prod)
+                if offer:
+                    offers.append(offer)
+
+            if max_pages > 1 and (unlimited or len(offers) < max_items):
+                sem = asyncio.Semaphore(5)
+
+                async def _fetch_page(p: int) -> list[dict]:
+                    async with sem:
+                        try:
+                            r = await client.get(f"{self.config.base_url}/api/products/?page={p}")
+                            if r.status_code == 200:
+                                return r.json().get("products") or []
+                        except Exception as exc:
+                            logger.warning("[hiddenwine] page %d fetch error: %s", p, exc)
+                        return []
+
+                pages_data = await asyncio.gather(*(_fetch_page(p) for p in range(2, max_pages + 1)))
+                for prods in pages_data:
+                    for prod in prods:
+                        offer = self._parse_product(prod)
+                        if offer:
+                            offers.append(offer)
+                            if not unlimited and len(offers) >= max_items:
+                                break
+                    if not unlimited and len(offers) >= max_items:
                         break
 
-                pag = payload.get("pagination") or {}
-                total_pages = int(pag.get("totalPages") or pag.get("total_pages") or 1)
-                if page >= total_pages or len(products) < page_size:
-                    break
-                page += 1
-
-        return offers[:max_items]
+        return offers if unlimited else offers[:max_items]
 
     def _parse_product(self, prod: dict) -> RawOffer | None:
         if prod.get("productKind") and str(prod.get("productKind")).lower() != "wine":

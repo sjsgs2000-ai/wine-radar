@@ -32,8 +32,8 @@ class BenchmarkUpdateRequest(BaseModel):
 
 class CollectRequest(BaseModel):
     stores: list[str] | None = Field(default=None, description="수집할 스토어 코드 목록 (미지정 시 전체)")
-    max_items_per_store: int | None = Field(default=None, ge=5, le=500)
-    enrich_limit: int | None = Field(default=None, ge=0, le=200)
+    max_items_per_store: int | None = Field(default=None, ge=0, le=5000)
+    enrich_limit: int | None = Field(default=None, ge=0, le=500)
 
 
 class WishlistToggleRequest(BaseModel):

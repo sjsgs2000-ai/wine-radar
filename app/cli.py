@@ -19,8 +19,8 @@ def main() -> None:
 
     p_collect = sub.add_parser("collect", help="Run daily collection pipeline across wine stores")
     p_collect.add_argument("--stores", nargs="*", default=None, help="Store codes to collect")
-    p_collect.add_argument("--max-items", type=int, default=60, help="Max items per store")
-    p_collect.add_argument("--enrich-limit", type=int, default=40, help="Max wines to enrich via Vivino")
+    p_collect.add_argument("--max-items", type=int, default=1000, help="Max items per store (0 = unlimited)")
+    p_collect.add_argument("--enrich-limit", type=int, default=120, help="Max wines to enrich via Vivino")
 
     sub.add_parser("rescore", help="Recalculate landed prices and Buy Scores")
 

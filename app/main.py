@@ -237,7 +237,7 @@ def get_summary() -> dict[str, Any]:
         "last_run": dict(last_run) if last_run else None,
         "next_daily_run_kst": next_run,
         "daily_schedule_kst": f"{DAILY_COLLECT_HOUR:02d}:{DAILY_COLLECT_MINUTE:02d} KST",
-        "pricing_engine": "100% 무료 다중 해외시세(프랑스·영국·미국·비비노 세전보정 + 직구몰 교차비교)",
+        "pricing_engine": "비비노 무료 시세(지역·세전 보정) + 직구몰 교차 비교",
     }
 
 

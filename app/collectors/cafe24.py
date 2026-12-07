@@ -21,11 +21,12 @@ PRODUCT_NO_RE = re.compile(r"/product/[^/]+/(\d+)/|product_no=(\d+)")
 class Cafe24Collector(BaseCollector):
     """Collects wine listings from Cafe24 category pages."""
 
-    async def fetch_offers(self, max_items: int = 60) -> list[RawOffer]:
+    async def fetch_offers(self, max_items: int = 1000) -> list[RawOffer]:
+        unlimited = max_items <= 0
         offers: list[RawOffer] = []
         seen_ids: set[str] = set()
         categories = self.config.categories or (("All", "/"),)
-        per_cat_target = max(15, (max_items // max(1, len(categories))) + 8)
+        per_cat_target = 500 if unlimited else max(40, (max_items // max(1, len(categories))) + 20)
 
         async with httpx.AsyncClient(
             timeout=20.0,
@@ -34,8 +35,8 @@ class Cafe24Collector(BaseCollector):
         ) as client:
             for raw_type, path in categories:
                 cat_collected = 0
-                for page in range(1, 5):
-                    if len(offers) >= max_items or cat_collected >= per_cat_target:
+                for page in range(1, 21):
+                    if (not unlimited and len(offers) >= max_items) or cat_collected >= per_cat_target:
                         break
                     sep = "&" if "?" in path else "?"
                     url = f"{self.config.base_url}{path}{sep}page={page}"
@@ -59,12 +60,12 @@ class Cafe24Collector(BaseCollector):
                         offers.append(item)
                         cat_collected += 1
                         added_this_page += 1
-                        if len(offers) >= max_items:
+                        if not unlimited and len(offers) >= max_items:
                             break
                     if added_this_page == 0:
                         break
 
-        return offers[:max_items]
+        return offers if unlimited else offers[:max_items]
 
     def _parse_page(self, html_text: str, raw_type: str) -> list[RawOffer]:
         soup = BeautifulSoup(html_text, "html.parser")

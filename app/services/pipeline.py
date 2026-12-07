@@ -53,7 +53,7 @@ async def run_collection_pipeline(
     async with _pipeline_lock:
         init_db()
         target_stores = [s for s in (store_codes or list(STORES.keys())) if s in STORES]
-        limit_per_store = max_items_per_store or MAX_ITEMS_PER_STORE
+        limit_per_store = MAX_ITEMS_PER_STORE if max_items_per_store is None else max_items_per_store
         max_enrich = MAX_ENRICH_PER_RUN if enrich_limit is None else enrich_limit
 
         started_at = _now_iso()

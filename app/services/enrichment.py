@@ -536,7 +536,8 @@ def _extract_normalized_usd_price(match_item: dict, fx_rates: dict[str, float]) 
             continue
         cur = str((p.get("currency") or {}).get("code") or "USD").upper()
         cur_rate = float(fx_rates.get(cur, usd_rate))
-        usd_val = (float(amount) * cur_rate) / usd_rate if usd_rate > 0 else float(amount)
+        qty = max(1, int(p.get("bottle_quantity") or 1))
+        usd_val = ((float(amount) / qty) * cur_rate) / usd_rate if usd_rate > 0 else (float(amount) / qty)
         vol = int((p.get("bottle_type") or {}).get("volume_ml") or 750)
         if 700 <= vol <= 800:
             candidates_750.append(usd_val)
@@ -564,46 +565,31 @@ async def enrich_wine_record(
     fx_rates: dict[str, float],
     country_hint: str | None = None,
 ) -> EnrichmentData:
-    """Run 100% free multi-region enrichment: store ratings + FR/UK/US shops + Vivino."""
+    """Run fast Vivino-first enrichment: store-page ratings + Vivino rating & calibrated price."""
     combined = await extract_store_page_metadata(client, store_code, offer_url)
 
-    # Query free EU/UK/US reference wine merchants + Vivino concurrently
     await asyncio.sleep(0.25)
-    shop_tasks = [
-        fetch_shopify_ref_quote(client, shop, english_name, vintage, country_hint, fx_rates)
-        for shop in FREE_REF_SHOPS
-    ]
-    viv_task = fetch_vivino_enrichment(client, english_name, vintage, country_hint, fx_rates)
-
-    results = await asyncio.gather(viv_task, *shop_tasks, return_exceptions=True)
+    viv_data, viv_quote = await fetch_vivino_enrichment(
+        client, english_name, vintage, country_hint, fx_rates
+    )
 
     quotes: list[ReferenceQuote] = []
-
-    # Process Vivino result
-    viv_res = results[0]
-    if not isinstance(viv_res, Exception):
-        viv_data, viv_quote = viv_res
-        if viv_data.vivino_rating and not combined.vivino_rating:
-            combined.vivino_rating = viv_data.vivino_rating
-        if viv_data.vivino_ratings_count:
-            combined.vivino_ratings_count = viv_data.vivino_ratings_count
-        if viv_data.vivino_url and not combined.vivino_url:
-            combined.vivino_url = viv_data.vivino_url
-        if viv_data.vivino_price_usd:
-            combined.vivino_price_usd = viv_data.vivino_price_usd
-        if viv_data.vivino_market_country:
-            combined.vivino_market_country = viv_data.vivino_market_country
-        if viv_data.region:
-            combined.region = viv_data.region
-        if viv_data.country:
-            combined.country = viv_data.country
-        if viv_quote:
-            quotes.append(viv_quote)
-
-    # Process free EU/UK/US reference shop quotes
-    for ref_res in results[1:]:
-        if isinstance(ref_res, ReferenceQuote):
-            quotes.append(ref_res)
+    if viv_data.vivino_rating and not combined.vivino_rating:
+        combined.vivino_rating = viv_data.vivino_rating
+    if viv_data.vivino_ratings_count:
+        combined.vivino_ratings_count = viv_data.vivino_ratings_count
+    if viv_data.vivino_url and not combined.vivino_url:
+        combined.vivino_url = viv_data.vivino_url
+    if viv_data.vivino_price_usd:
+        combined.vivino_price_usd = viv_data.vivino_price_usd
+    if viv_data.vivino_market_country:
+        combined.vivino_market_country = viv_data.vivino_market_country
+    if viv_data.region:
+        combined.region = viv_data.region
+    if viv_data.country:
+        combined.country = viv_data.country
+    if viv_quote:
+        quotes.append(viv_quote)
 
     combined.quotes = quotes
     fair_krw, fair_src, fair_conf = compute_fair_ex_tax_krw(quotes)
