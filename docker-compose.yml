@@ -1,0 +1,17 @@
+services:
+  wine-radar:
+    build: .
+    container_name: wine-radar
+    ports:
+      - "8000:8000"
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - DATABASE_PATH=/app/data/wine_radar.db
+      - DAILY_COLLECT_HOUR=8
+      - DAILY_COLLECT_MINUTE=0
+      - AUTO_SCHEDULE_ENABLED=true
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
