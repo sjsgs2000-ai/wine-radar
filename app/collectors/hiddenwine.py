@@ -111,7 +111,7 @@ class HiddenWineCollector(BaseCollector):
             store_code=self.config.code,
             external_id=str(pid),
             raw_title=title,
-            url=f"{self.config.base_url}/wines/{pid}",
+            url=f"{self.config.base_url}/products/{pid}",
             currency=currency,
             list_price_fx=price,
             regular_price_fx=regular,

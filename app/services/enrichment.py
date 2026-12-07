@@ -462,40 +462,25 @@ async def fetch_vivino_enrichment(
     if country_obj.get("name"):
         data.country = str(country_obj["name"])
 
-    # Extract 750ml-normalized USD price and calibrate by detected Vivino market country
+    # Extract pure 750ml-normalized Vivino overseas price as-is (no tax/margin distortion)
     usd_price = _extract_normalized_usd_price(best_match, fx_rates)
     quote_obj: ReferenceQuote | None = None
     if usd_price:
         data.vivino_price_usd = round(usd_price, 2)
         usd_rate = float(fx_rates.get("USD", 1380.0))
         mc = (market_country or "US").upper()
-        is_eu_wine = _is_european_wine(data.country or country_hint, english_name)
-
-        if mc == "US":
-            factor = 0.82 if is_eu_wine else 0.95
-            note = "비비노 US 마켓 (유럽와인 유통마진 -18% 보정)" if is_eu_wine else "비비노 US 마켓 (-5% 보정)"
-            is_eu_primary = False
-        elif mc in ("FR", "DE", "IT", "ES", "GB", "NL", "BE", "AT"):
-            factor = 1.0 / 1.20
-            note = f"비비노 {mc} 마켓 (VAT 20% 제외)"
-            is_eu_primary = True
-        else:
-            factor = 0.90
-            note = f"비비노 {mc} 마켓 (-10% 보정)"
-            is_eu_primary = False
-
-        ex_tax_krw = int(round(usd_price * factor * usd_rate))
+        pure_krw = int(round(usd_price * usd_rate))
         quote_obj = ReferenceQuote(
-            source_code=f"vivino_{mc.lower()}",
-            label=f"비비노 ({mc})",
+            source_code="vivino_global",
+            label=f"비비노 해외평균가 ({mc})",
             market_country=mc,
             currency="USD",
             raw_price_fx=round(usd_price, 2),
-            ex_tax_krw=ex_tax_krw,
-            adjustment_note=note,
+            ex_tax_krw=pure_krw,
+            adjustment_note="비비노 순수 해외 평균가 (750ml 기준, 별도 세금·보정 미적용)",
             matched_title=str(v.get("name") or english_name),
             url=data.vivino_url,
-            is_eu_primary=is_eu_primary,
+            is_eu_primary=False,
         )
 
     return data, quote_obj

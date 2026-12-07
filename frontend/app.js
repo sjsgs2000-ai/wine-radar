@@ -271,9 +271,10 @@ function renderWineGrid(items) {
 
         <div class="card-actions">
           <div class="card-actions-left">
-            <button type="button" class="btn btn-outline btn-sm" data-action="detail" data-offer-id="${item.id}">상세 분석</button>
+            <button type="button" class="btn btn-outline btn-sm" data-action="detail" data-offer-id="${item.id}">상세</button>
             <a class="btn btn-primary btn-sm" href="${esc(item.url)}" target="_blank" rel="noopener noreferrer">구매처 ↗</a>
-            <a class="btn btn-ghost btn-sm" href="${esc(item.winesearcher_url)}" target="_blank" rel="noopener noreferrer" title="와인서처에서 시세 확인">서처 ↗</a>
+            <a class="btn btn-ghost btn-sm" href="${esc(item.vivino_search_url)}" target="_blank" rel="noopener noreferrer" title="비비노에서 확인">비비노 ↗</a>
+            <a class="btn btn-ghost btn-sm" href="${esc(item.winesearcher_url)}" target="_blank" rel="noopener noreferrer" title="와인서처 해외가 확인">서처(해외) ↗</a>
           </div>
           <button
             type="button"
@@ -332,32 +333,7 @@ function renderPriceHistorySvg(history) {
 function renderOfferModal(o) {
   const tb = o.tax_breakdown || {};
   const sb = o.score_breakdown || {};
-  const sources = Array.isArray(o.benchmark_sources) ? o.benchmark_sources : [];
-
-  const sourcesHtml = sources.length
-    ? `<div class="detail-section" style="margin-bottom:16px;">
-        <h3>무료 다중 해외 시세 산출 내역 (세전·지역 보정)</h3>
-        <div class="breakdown-list">
-          ${sources.map((s) => `
-            <div class="breakdown-row">
-              <span>
-                <strong>${esc(s.label)}</strong>
-                <small class="muted" style="margin-left:6px;">${esc(s.adjustment_note || "")}</small>
-              </span>
-              <span>
-                <small class="muted">${fmtFX(s.raw_price_fx, s.currency)} → </small>
-                <strong>${fmtKRW(s.ex_tax_krw)}</strong>
-                ${s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" style="margin-left:6px;color:var(--claret);">↗</a>` : ""}
-              </span>
-            </div>`).join("")}
-          <div class="breakdown-row is-emphasis">
-            <span>최종 적용 해외 세전평균가 (${esc(formatBenchmarkLabel(o.benchmark_source))})</span>
-            <span>${fmtKRW(o.benchmark_krw)}</span>
-          </div>
-        </div>
-      </div>`
-    : "";
-
+  const bd = sb.bonus_detail || {};
   const peersHtml = (o.other_stores || []).length
     ? `<div class="detail-section" style="margin-bottom:16px;">
         <h3>타 직구 사이트 동일 와인 비교</h3>
@@ -392,9 +368,9 @@ function renderOfferModal(o) {
         <p class="muted" style="margin:2px 0 10px;font-size:0.84rem;">${esc(o.english_name || o.raw_title)}</p>
         <div style="display:flex;gap:8px;flex-wrap:wrap;">
           <a class="btn btn-primary btn-sm" href="${esc(o.url)}" target="_blank" rel="noopener noreferrer">직구 사이트에서 구매 ↗</a>
-          <a class="btn btn-outline btn-sm" href="${esc(o.winesearcher_url)}" target="_blank" rel="noopener noreferrer">와인서처 확인 ↗</a>
-          <a class="btn btn-outline btn-sm" href="${esc(o.vivino_search_url)}" target="_blank" rel="noopener noreferrer">비비노 보기 ↗</a>
-          <button type="button" class="btn btn-outline btn-sm" id="btn-live-enrich" data-wine-id="${o.wine_id}" data-offer-id="${o.id}">해외시세·비비노 실시간 재조회</button>
+          <a class="btn btn-outline btn-sm" href="${esc(o.vivino_search_url)}" target="_blank" rel="noopener noreferrer">비비노 가격·평점 보기 ↗</a>
+          <a class="btn btn-outline btn-sm" href="${esc(o.winesearcher_url)}" target="_blank" rel="noopener noreferrer">와인서처(해외가) ↗</a>
+          <button type="button" class="btn btn-outline btn-sm" id="btn-live-enrich" data-wine-id="${o.wine_id}" data-offer-id="${o.id}">비비노 실시간 재조회</button>
         </div>
       </div>
     </div>
@@ -408,7 +384,7 @@ function renderOfferModal(o) {
           <div class="breakdown-row"><span>관세·주세·교육세·부가세</span><span>${o.pricing_mode === "ddp" ? "판매가 포함 (DDP)" : fmtKRW(o.tax_krw)}</span></div>
           <div class="breakdown-row"><span>해외카드 수수료 (1.0%)</span><span>${fmtKRW(o.card_fee_krw)}</span></div>
           <div class="breakdown-row is-emphasis"><span>최종 실구매가</span><span>${fmtKRW(o.landed_krw)}</span></div>
-          ${o.benchmark_krw ? `<div class="breakdown-row"><span>${esc(formatBenchmarkLabel(o.benchmark_source))} (세전)</span><span>${fmtKRW(o.benchmark_krw)} (${o.ws_ratio ? `${o.ws_ratio.toFixed(2)}x` : "-"})</span></div>` : ""}
+          ${o.benchmark_krw ? `<div class="breakdown-row"><span>순수 해외 평균가 (${esc(formatBenchmarkLabel(o.benchmark_source))})</span><span>${o.vivino_price_usd ? `$${o.vivino_price_usd} · ` : ""}${fmtKRW(o.benchmark_krw)} (${o.ws_ratio ? `${o.ws_ratio.toFixed(2)}x` : "-"})</span></div>` : ""}
         </div>
         <p class="muted" style="font-size:0.77rem;margin:0;">${esc(tb.explanation || "")}</p>
       </div>
@@ -417,23 +393,25 @@ function renderOfferModal(o) {
         <h3>추천 점수 산출 근거 (${Number(o.buy_score).toFixed(1)} / 100)</h3>
         <div class="score-bars">
           <div class="bar-row">
-            <div class="bar-label"><span>가격 매력도 (해외 세전가 대비)</span><strong>${sb.price_score ?? 0} / 50</strong></div>
-            <div class="bar-track"><div class="bar-fill" style="width:${((sb.price_score || 0) / 50) * 100}%"></div></div>
+            <div class="bar-label"><span>가격 매력도 (해외 평균가 대비)</span><strong>${sb.price_score ?? 0} / 60</strong></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${((sb.price_score || 0) / 60) * 100}%"></div></div>
           </div>
           <div class="bar-row">
-            <div class="bar-label"><span>비비노 평가 (평점 + 리뷰 신뢰도)</span><strong>${sb.vivino_score ?? 0} / 30</strong></div>
+            <div class="bar-label"><span>비비노 평가 (평점 + 리뷰 수)</span><strong>${sb.vivino_score ?? 0} / 30</strong></div>
             <div class="bar-track"><div class="bar-fill" style="width:${((sb.vivino_score || 0) / 30) * 100}%"></div></div>
           </div>
           <div class="bar-row">
-            <div class="bar-label"><span>평론가 점수 &amp; 할인 시그널</span><strong>${sb.critic_deal_score ?? 0} / 20</strong></div>
-            <div class="bar-track"><div class="bar-fill" style="width:${((sb.critic_deal_score || 0) / 20) * 100}%"></div></div>
+            <div class="bar-label"><span>추가 보너스 (세일·평론가·최저가)</span><strong>${sb.critic_deal_score ?? 0} / 10</strong></div>
+            <div class="bar-track"><div class="bar-fill" style="width:${((sb.critic_deal_score || 0) / 10) * 100}%"></div></div>
           </div>
         </div>
-        <p class="card-reason" style="margin-top:12px;">${esc(o.recommendation_reason || "")}</p>
+        <p class="muted" style="font-size:0.75rem;margin:8px 0 0;">
+          보너스 상세: 상점 세일 ${bd.discount_pct || 0}% (+${bd.sale_pts || 0}) · 평론가 ${bd.best_critic ? `${bd.best_critic}점` : "미등록"} (+${bd.critic_pts || 0}) · 타 사이트 최저가 (+${bd.best_store_pts || 0})
+        </p>
+        <p class="card-reason" style="margin-top:8px;">${esc(o.recommendation_reason || "")}</p>
       </div>
     </div>
 
-    ${sourcesHtml}
     ${peersHtml}
 
     <div class="detail-section" style="margin-bottom:16px;">

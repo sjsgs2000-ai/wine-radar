@@ -462,13 +462,13 @@ def rescore_all_offers(
             elif r["ws_price_usd"] and float(r["ws_price_usd"]) > 0:
                 benchmark_krw = int(round(float(r["ws_price_usd"]) * usd_rate))
                 benchmark_source = r["ws_source"] or "manual_ws"
+            elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
+                # Pure Vivino overseas average price as-is (no tax/margin adjustment)
+                benchmark_krw = int(round(float(r["vivino_price_usd"]) * usd_rate))
+                benchmark_source = "vivino_global"
             elif r["fair_price_krw"] and int(r["fair_price_krw"]) > 0:
                 benchmark_krw = int(r["fair_price_krw"])
-                benchmark_source = r["fair_price_source"] or "free_consensus"
-            elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
-                # Calibrate raw Vivino USD fallback conservatively by 0.85
-                benchmark_krw = int(round(float(r["vivino_price_usd"]) * 0.85 * usd_rate))
-                benchmark_source = "vivino_us"
+                benchmark_source = r["fair_price_source"] or "vivino_global"
             elif len(peer_prices) >= 2:
                 med_landed = peer_prices[len(peer_prices) // 2]
                 benchmark_krw = int(round(med_landed / 1.45))

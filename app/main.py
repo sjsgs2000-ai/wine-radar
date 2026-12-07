@@ -95,10 +95,14 @@ app.add_middleware(
 )
 
 
-def _winesearcher_search_url(english_name: str, vintage: int | None) -> str:
-    q = f"{english_name} {vintage}" if vintage and str(vintage) not in english_name else english_name
-    slug = quote_plus(q.strip())
-    return f"https://www.wine-searcher.com/find/{slug}"
+def _winesearcher_search_url(english_name: str, vintage: int | None, country: str | None = None) -> str:
+    clean = english_name.strip()
+    if vintage:
+        clean = clean.replace(str(vintage), "").strip()
+    slug = quote_plus(clean.lower())
+    v_seg = str(vintage) if vintage else "1"
+    loc = "usa" if (country or "").lower() in ("usa", "united states") else "europe"
+    return f"https://www.wine-searcher.com/find/{slug}/{v_seg}/{loc}/usd"
 
 
 def _format_offer_row(row: Any) -> dict[str, Any]:
@@ -110,6 +114,7 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
     d["winesearcher_url"] = _winesearcher_search_url(
         d.get("english_name") or d.get("canonical_name") or d.get("raw_title") or "",
         d.get("vintage"),
+        d.get("country"),
     )
     if not d.get("vivino_url"):
         q = quote_plus(d.get("english_name") or d.get("canonical_name") or "")
