@@ -64,11 +64,12 @@ WINE_SELECT_COLS = """
     w.vintage_score, w.vintage_grade, w.vintage_note, w.drink_window,
     w.volume_ml,
     w.vivino_rating, w.vivino_ratings_count, w.vivino_url,
-    w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country,
+    w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country, w.vivino_price_basis,
     w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
     w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
     w.benchmark_sources_json,
     w.domestic_price_krw, w.domestic_street_krw,
+    w.domestic_price_min_krw, w.domestic_price_max_krw, w.domestic_price_count, w.dotori_wine_id,
     w.domestic_price_source, w.domestic_price_url, w.domestic_updated_at,
     w.rp_score, w.js_score, w.ws_critic_score, w.we_score
 """
@@ -737,12 +738,16 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
                 vivino_price_usd = COALESCE(?, vivino_price_usd),
                 vivino_price_krw = COALESCE(?, vivino_price_krw),
                 vivino_market_country = COALESCE(?, vivino_market_country),
+                vivino_price_basis = COALESCE(?, vivino_price_basis),
                 fair_price_krw = COALESCE(?, fair_price_krw),
                 fair_price_source = COALESCE(?, fair_price_source),
                 fair_price_confidence = COALESCE(?, fair_price_confidence),
                 benchmark_sources_json = COALESCE(?, benchmark_sources_json),
-                domestic_price_krw = COALESCE(?, domestic_price_krw),
                 domestic_street_krw = COALESCE(?, domestic_street_krw),
+                domestic_price_min_krw = COALESCE(?, domestic_price_min_krw),
+                domestic_price_max_krw = COALESCE(?, domestic_price_max_krw),
+                domestic_price_count = COALESCE(?, domestic_price_count),
+                dotori_wine_id = COALESCE(?, dotori_wine_id),
                 domestic_price_source = COALESCE(?, domestic_price_source),
                 domestic_price_url = COALESCE(?, domestic_price_url),
                 domestic_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE domestic_updated_at END,
@@ -770,15 +775,19 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
                 edata.vivino_price_usd,
                 viv_krw,
                 edata.vivino_market_country,
+                edata.vivino_price_basis,
                 edata.fair_price_krw,
                 edata.fair_price_source,
                 edata.fair_price_confidence,
                 quotes_json,
-                edata.domestic_price_krw,
-                edata.domestic_street_krw,
+                edata.domestic_price_avg_krw,
+                edata.domestic_price_min_krw,
+                edata.domestic_price_max_krw,
+                edata.domestic_price_count or None,
+                edata.dotori_wine_id,
                 edata.domestic_price_source,
                 edata.domestic_price_url,
-                edata.domestic_price_krw,
+                edata.domestic_price_avg_krw,
                 now_iso,
                 edata.sub_region,
                 edata.grapes,
@@ -798,6 +807,29 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
                 wine_id,
             ),
         )
+        if edata.dotori_sightings:
+            conn.execute(
+                "DELETE FROM domestic_price_reports WHERE wine_id = ? AND note LIKE '[도토리]%'",
+                (wine_id,),
+            )
+            for sg in edata.dotori_sightings[:6]:
+                ch_lbl = f"{sg.mart_name} {sg.branch_name}".strip()
+                note_lbl = f"[도토리] {'행사' if sg.is_sale else '실구매'}"
+                conn.execute(
+                    """
+                    INSERT INTO domestic_price_reports (wine_id, channel_name, price_krw, vintage, note, purchased_at, created_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        wine_id,
+                        ch_lbl,
+                        sg.price_krw,
+                        int(sg.vintage) if sg.vintage.isdigit() else None,
+                        note_lbl,
+                        sg.purchase_date,
+                        now_iso,
+                    ),
+                )
 
     rescore_all_offers(fx_rates=rates, record_snapshot=False)
     return {
@@ -805,9 +837,11 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
         "wine_id": wine_id,
         "vivino_rating": edata.vivino_rating,
         "vivino_ratings_count": edata.vivino_ratings_count,
+        "vivino_price_basis": edata.vivino_price_basis,
         "fair_price_krw": edata.fair_price_krw,
-        "domestic_price_krw": edata.domestic_price_krw,
-        "domestic_street_krw": edata.domestic_street_krw,
+        "domestic_price_avg_krw": edata.domestic_price_avg_krw,
+        "domestic_price_min_krw": edata.domestic_price_min_krw,
+        "domestic_price_count": edata.domestic_price_count,
         "grapes": edata.grapes,
         "sub_region": edata.sub_region,
     }

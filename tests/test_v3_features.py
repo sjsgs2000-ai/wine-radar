@@ -8,7 +8,8 @@ import app.config as cfg
 import app.database as db
 from app.main import app
 from app.services.alerts import detect_and_record_alerts, get_alert_settings, save_alert_settings
-from app.services.domestic_prices import _parse_wine21_detail_html, _wine21_query_candidates
+from app.services.domestic_prices import _parse_wine21_tasting_only, is_cuvee_compatible
+from app.services.enrichment import _compute_robust_all_vintage_usd, _extract_single_match_usd_price
 from app.services.normalizer import make_wine_key, normalize_wine
 from app.services.recommender import evaluate_offer
 from app.services.vintage_chart import evaluate_vintage
@@ -75,33 +76,57 @@ def test_recommender_factors_vintage_chart_and_domestic_savings():
     assert legend.savings_vs_domestic_krw == 170000
 
 
-def test_wine21_detail_html_parser_and_query_candidates():
-    queries = _wine21_query_candidates("Château Pontet-Canet Pauillac 5ème Cru 2016", None)
-    assert queries and "Pontet Canet" in queries[0]
+def test_cuvee_compatibility_and_vivino_all_vintage_median():
+    # Reject Riserva / Rosé / Special Selection / Second-wine cross-matches
+    assert not is_cuvee_compatible(
+        "Poggio di Sotto Brunello di Montalcino 2019",
+        "Poggio di Sotto Brunello di Montalcino Riserva 2019",
+    )
+    assert not is_cuvee_compatible(
+        "Taittinger Comtes de Champagne Brut Rose 2008",
+        "Taittinger Comtes de Champagne Blanc de Blancs 2008",
+    )
+    assert not is_cuvee_compatible(
+        "Caymus Special Selection Cabernet Sauvignon",
+        "Caymus Cabernet Sauvignon",
+    )
+    assert is_cuvee_compatible(
+        "Chateau Pontet-Canet Pauillac 2016",
+        "Château Pontet-Canet Pauillac (Grand Cru Classé) 2020",
+    )
 
+    # Vivino bottle_quantity=12 is merchant stock/MOQ, NOT a 12-bottle total price!
+    fx = {"USD": 1350.0}
+    m_item = {
+        "vintage": {"year": 2020},
+        "price": {"amount": 189.95, "unit_amount": 0, "bottle_quantity": 12, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}},
+    }
+    assert _extract_single_match_usd_price(m_item, fx) == 189.95
+
+    # All-vintage median ignores rare collector old-vintage spikes ($392 for 2008) when evaluating 2022 release
+    vintages = [
+        {"vintage": {"year": 2008}, "price": {"amount": 392.0, "unit_amount": 0, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}}},
+        {"vintage": {"year": 2022}, "price": {"amount": 85.0, "unit_amount": 0, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}}},
+        {"vintage": {"year": 2023}, "price": {"amount": 82.0, "unit_amount": 0, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}}},
+        {"vintage": {"year": 2024}, "price": {"amount": 79.99, "unit_amount": 0, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}}},
+    ]
+    med_usd, basis = _compute_robust_all_vintage_usd(vintages, target_vintage=2022, fx_rates=fx)
+    assert med_usd == 82.0
+    assert "전빈티지 중앙값" in basis
+
+    # Wine21 tasting-only parser must NEVER populate domestic price fields
     sample_html = """
-    <p class="wine-price"><strong>490,000원</strong>( 750ml )</p>
+    <p class="wine-price"><strong>1,800,000원</strong>( 750ml )</p>
     <div class="wine-components"><ul>
       <li><p class="wine-c-txt">당도</p><div class="filter-grade"><a class='on'></a><a></a><a></a><a></a><a></a></div></li>
-      <li><p class="wine-c-txt">산도</p><div class="filter-grade"><a class='on'></a><a class='on'></a><a class='on'></a><a></a><a></a></div></li>
       <li><p class="wine-c-txt">바디</p><div class="filter-grade"><a class='on'></a><a class='on'></a><a class='on'></a><a class='on'></a><a></a></div></li>
-      <li><p class="wine-c-txt">타닌</p><div class="filter-grade"><a class='on'></a><a class='on'></a><a class='on'></a><a class='on'></a><a></a></div></li>
     </ul></div>
-    <div class="view-wine-matching"><div>아로마</div><ul><li><p>카시스</p></li><li><p>바닐라</p></li></ul></div>
-    <div class="wine-d-box-info-list">
-      <dl><dt>생산자</dt><dd>오퍼스 원 Opus One</dd></dl>
-      <dl><dt>국가/생산지역</dt><dd>미국 > 캘리포니아 > 나파 밸리</dd></dl>
-      <dl><dt>주요품종</dt><dd>카베르네 소비뇽</dd></dl>
-      <dl><dt>추천음식</dt><dd>스테이크</dd></dl>
-    </div>
     """
-    info = _parse_wine21_detail_html(sample_html, 162670)
-    assert info.domestic_price_krw == 490000
-    assert info.domestic_street_krw == 392000
+    info = _parse_wine21_tasting_only(sample_html)
+    assert info.domestic_price_avg_krw is None
+    assert info.domestic_price_min_krw is None
     assert info.style_sweetness == 1
     assert info.style_body == 4
-    assert "카시스" in info.aroma_tags
-    assert info.grapes == "카베르네 소비뇽"
 
 
 def test_alerts_and_domestic_price_api_flow(tmp_path, monkeypatch):

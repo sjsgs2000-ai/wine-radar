@@ -342,7 +342,7 @@ async def run_collection_pipeline(
                     follow_redirects=True,
                     headers={"User-Agent": USER_AGENT},
                 ) as client:
-                    sem = asyncio.Semaphore(4)
+                    sem = asyncio.Semaphore(2)
 
                     async def _worker(cand: tuple[int, str, str, str, int | None, str | None, str | None]):
                         wid, scode, ourl, ename, vint, ctry, kname = cand
@@ -394,12 +394,16 @@ async def run_collection_pipeline(
                                 vivino_price_usd = COALESCE(?, vivino_price_usd),
                                 vivino_price_krw = COALESCE(?, vivino_price_krw),
                                 vivino_market_country = COALESCE(?, vivino_market_country),
+                                vivino_price_basis = COALESCE(?, vivino_price_basis),
                                 fair_price_krw = COALESCE(?, fair_price_krw),
                                 fair_price_source = COALESCE(?, fair_price_source),
                                 fair_price_confidence = COALESCE(?, fair_price_confidence),
                                 benchmark_sources_json = COALESCE(?, benchmark_sources_json),
-                                domestic_price_krw = COALESCE(?, domestic_price_krw),
                                 domestic_street_krw = COALESCE(?, domestic_street_krw),
+                                domestic_price_min_krw = COALESCE(?, domestic_price_min_krw),
+                                domestic_price_max_krw = COALESCE(?, domestic_price_max_krw),
+                                domestic_price_count = COALESCE(?, domestic_price_count),
+                                dotori_wine_id = COALESCE(?, dotori_wine_id),
                                 domestic_price_source = COALESCE(?, domestic_price_source),
                                 domestic_price_url = COALESCE(?, domestic_price_url),
                                 domestic_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE domestic_updated_at END,
@@ -429,15 +433,19 @@ async def run_collection_pipeline(
                                 edata.vivino_price_usd,
                                 viv_krw,
                                 edata.vivino_market_country,
+                                edata.vivino_price_basis,
                                 edata.fair_price_krw,
                                 edata.fair_price_source,
                                 edata.fair_price_confidence,
                                 quotes_json,
-                                edata.domestic_price_krw,
-                                edata.domestic_street_krw,
+                                edata.domestic_price_avg_krw,
+                                edata.domestic_price_min_krw,
+                                edata.domestic_price_max_krw,
+                                edata.domestic_price_count or None,
+                                edata.dotori_wine_id,
                                 edata.domestic_price_source,
                                 edata.domestic_price_url,
-                                edata.domestic_price_krw,
+                                edata.domestic_price_avg_krw,
                                 now_e,
                                 edata.rp_score,
                                 edata.js_score,
@@ -459,7 +467,30 @@ async def run_collection_pipeline(
                                 wid,
                             ),
                         )
-                        if edata.vivino_rating or edata.fair_price_krw or edata.domestic_price_krw:
+                        if edata.dotori_sightings:
+                            conn.execute(
+                                "DELETE FROM domestic_price_reports WHERE wine_id = ? AND note LIKE '[도토리]%'",
+                                (wid,),
+                            )
+                            for sg in edata.dotori_sightings[:6]:
+                                ch_lbl = f"{sg.mart_name} {sg.branch_name}".strip()
+                                note_lbl = f"[도토리] {'행사' if sg.is_sale else '실구매'}"
+                                conn.execute(
+                                    """
+                                    INSERT INTO domestic_price_reports (wine_id, channel_name, price_krw, vintage, note, purchased_at, created_at)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                                    """,
+                                    (
+                                        wid,
+                                        ch_lbl,
+                                        sg.price_krw,
+                                        int(sg.vintage) if sg.vintage.isdigit() else None,
+                                        note_lbl,
+                                        sg.purchase_date,
+                                        now_e,
+                                    ),
+                                )
+                        if edata.vivino_rating or edata.fair_price_krw or edata.domestic_price_avg_krw:
                             enriched_count += 1
 
             rescore_all_offers(fx_rates=fx_rates, record_snapshot=True)

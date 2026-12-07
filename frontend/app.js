@@ -186,32 +186,34 @@ function renderVintageBadge(item) {
 }
 
 function renderWineCard(item) {
-  const domRef = item.domestic_street_krw || item.domestic_price_krw;
+  const domRef = item.domestic_street_krw;
   const domSave = item.savings_vs_domestic_krw;
+  const domMin = item.domestic_price_min_krw;
+  const domCnt = item.domestic_price_count;
   const domHtml = domRef
     ? `<div class="pc-col">
-         <span class="pc-label">${item.domestic_street_krw ? "국내 샵·제보가" : "국내 소비자가"}</span>
-         <span class="pc-val">${fmtShortKrw(domRef)}</span>
+         <span class="pc-label">${esc(item.domestic_price_source || "도토리 국내 실구매가")}</span>
+         <span class="pc-val">${fmtShortKrw(domRef)}${domMin && domMin < domRef ? ` <small style="font-weight:500;color:var(--text-muted)">(최저 ${fmtShortKrw(domMin)})</small>` : ""}</span>
          <span class="pc-sub ${domSave > 0 ? "pc-save" : "pc-warn"}">
-           ${domSave > 0 ? `▼ ${fmtShortKrw(domSave)} 절약` : domSave < 0 ? `▲ ${fmtShortKrw(Math.abs(domSave))} 높음` : "동일"}
+           ${domSave > 0 ? `▼ 국내대비 ${fmtShortKrw(domSave)} 절약` : domSave < 0 ? `▲ 국내가 ${fmtShortKrw(Math.abs(domSave))} 더 저렴` : "국내가 동일"}
          </span>
        </div>`
     : `<div class="pc-col">
-         <span class="pc-label">국내 구입가</span>
-         <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">제보/조회 대기</span>
-         <span class="pc-sub">상세에서 입력·조회</span>
+         <span class="pc-label">도토리·어쏨 국내가</span>
+         <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">국내 기록 없음</span>
+         <span class="pc-sub">상세에서 조회·제보</span>
        </div>`;
 
   const ovHtml = item.benchmark_krw
     ? `<div class="pc-col">
-         <span class="pc-label">비비노 해외가</span>
+         <span class="pc-label">${esc(item.vivino_price_basis || "비비노 전빈티지 중앙값")}</span>
          <span class="pc-val">${fmtShortKrw(item.benchmark_krw)}</span>
          <span class="pc-sub ${item.ws_ratio <= 1.25 ? "pc-save" : ""}">
            ${item.vivino_price_usd ? `$${Math.round(item.vivino_price_usd)} · ` : ""}${item.ws_ratio ? item.ws_ratio.toFixed(2) + "배" : ""}
          </span>
        </div>`
     : `<div class="pc-col">
-         <span class="pc-label">비비노 해외가</span>
+         <span class="pc-label">비비노 해외평균가</span>
          <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">매칭 대기</span>
          <span class="pc-sub">상세에서 즉시조회</span>
        </div>`;
@@ -397,14 +399,20 @@ async function openWineModal(offerId) {
             <span class="pc-sub">${esc(d.currency)} ${Number(d.list_price_fx).toLocaleString()} · 세금 ${fmtKrw(d.tax_krw)} · 배송 ${fmtKrw(d.shipping_krw)}</span>
           </div>
           <div class="pc-col">
-            <span class="pc-label">${d.domestic_price_source || "국내 구입가"}</span>
-            <span class="pc-val">${domRef ? fmtKrw(domRef) : "미등록"}</span>
+            <span class="pc-label">${esc(d.domestic_price_source || "도토리·어쏨 국내 실구매가")}</span>
+            <span class="pc-val">${d.domestic_street_krw ? fmtKrw(d.domestic_street_krw) : "미등록"}</span>
             <span class="pc-sub ${d.savings_vs_domestic_krw > 0 ? "pc-save" : ""}">
-              ${d.savings_vs_domestic_krw > 0 ? `국내 대비 ${fmtKrw(d.savings_vs_domestic_krw)} 절약` : d.domestic_price_krw ? `소비자가 ${fmtKrw(d.domestic_price_krw)}` : "아래에서 제보·조회"}
+              ${
+                d.savings_vs_domestic_krw > 0
+                  ? `국내 평균 대비 ${fmtKrw(d.savings_vs_domestic_krw)} 절약`
+                  : d.domestic_price_min_krw
+                  ? `국내 최저 ${fmtKrw(d.domestic_price_min_krw)} ~ 최고 ${fmtKrw(d.domestic_price_max_krw || d.domestic_street_krw)}`
+                  : "아래에서 도토리·어쏨 실구매가 제보"
+              }
             </span>
           </div>
           <div class="pc-col">
-            <span class="pc-label">순수 비비노 해외평균가</span>
+            <span class="pc-label">${esc(d.vivino_price_basis || "비비노 전빈티지 중앙값")}</span>
             <span class="pc-val">${d.benchmark_krw ? fmtKrw(d.benchmark_krw) : "미매칭"}</span>
             <span class="pc-sub">${d.vivino_price_usd ? `$${d.vivino_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}</span>
           </div>
@@ -412,12 +420,11 @@ async function openWineModal(offerId) {
 
         <div class="ext-links-row">
           <a class="btn btn-primary" href="${esc(d.url)}" target="_blank" rel="noopener">직구 사이트 이동 ↗</a>
-          <button class="btn btn-outline" id="btn-modal-enrich">🔄 비비노·와인21 실시간 조회</button>
+          <button class="btn btn-outline" id="btn-modal-enrich">🔄 비비노·도토리 실시간 조회</button>
           <a class="btn btn-subtle" href="${esc(d.vivino_search_url)}" target="_blank" rel="noopener">비비노 ↗</a>
           <a class="btn btn-subtle" href="${esc(d.winesearcher_url)}" target="_blank" rel="noopener">와인서처(해외) ↗</a>
           <a class="btn btn-subtle" href="${esc(domLinks.dotori_url || "#")}" target="_blank" rel="noopener">도토리와인 ↗</a>
-          <a class="btn btn-subtle" href="${esc(domLinks.wine21_url || "#")}" target="_blank" rel="noopener">와인21 ↗</a>
-          <a class="btn btn-subtle" href="${esc(domLinks.winenara_url || "#")}" target="_blank" rel="noopener">와인나라 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.com/")}" target="_blank" rel="noopener">어쏨가이드 ↗</a>
         </div>
       </div>
     </div>
