@@ -56,7 +56,19 @@
 
 텔레그램 봇 토큰과 디스코드 웹훅 주소는 API 응답에서 끝 4자리만 보이도록 가려집니다.
 
-## 빠른 실행 방법
+## 더블클릭으로 실행하기
+
+[Python 3.10 이상](https://www.python.org/downloads/)만 설치되어 있으면 됩니다. Windows에서는 설치할 때 **Add python.exe to PATH**를 체크하세요.
+
+| 운영체제 | 실행 파일 |
+|---|---|
+| Windows | `run_windows.bat` 더블클릭 |
+| Mac | `run_mac.command` 더블클릭 (처음 한 번은 마우스 오른쪽 버튼 → 열기) |
+| Linux | 터미널에서 `./run_linux.sh` |
+
+처음 실행할 때 필요한 패키지를 설치하느라 1~2분 걸리고, 그다음부터는 바로 켜집니다. 브라우저에 `http://localhost:8000`이 열리면 오른쪽 위 **전체 수집** 버튼을 눌러 데이터를 모으세요. 실행 창을 닫으면 서버가 꺼집니다.
+
+## 빠른 실행 방법 (명령어)
 
 ```bash
 pip install -r requirements.txt
