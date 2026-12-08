@@ -21,6 +21,7 @@ from urllib.parse import quote_plus
 import httpx
 
 from app.config import USER_AGENT
+from app.services.geography import GeoMatch, canonicalize_external, merge_geo
 from app.services.domestic_prices import (
     DotoriPurchaseSighting,
     fetch_dotori_domestic_price,
@@ -94,6 +95,49 @@ class EnrichmentData:
     domestic_price_url: str | None = None
     dotori_wine_id: int | None = None
     dotori_sightings: list[DotoriPurchaseSighting] = field(default_factory=list)
+    # Canonical geography resolved from Vivino / Dotori / Wine21 place strings
+    geo: GeoMatch | None = None
+
+
+# Vivino shows retail prices of the visitor's market. Convert them to a comparable
+# overseas ex-tax price (the README's documented rules):
+#  - US market, non-US wine: 3-tier import margin → x0.82
+#  - EU / UK markets: remove 20% VAT → ÷1.20
+#  - KR market: Korean retail already includes Korean liquor taxes → not an overseas price
+EU_UK_MARKETS = {
+    "FR", "DE", "IT", "ES", "PT", "NL", "BE", "AT", "IE", "DK", "SE", "FI", "GB", "UK", "CH", "LU",
+}
+US_IMPORT_MARGIN_FACTOR = 0.82
+EU_VAT_DIVISOR = 1.20
+
+
+def adjust_vivino_price_usd(
+    price_usd: float | None, market_country: str | None, wine_country: str | None
+) -> float | None:
+    if not price_usd or price_usd <= 0:
+        return None
+    mc = (market_country or "US").upper()
+    if mc == "KR":
+        return None
+    if mc == "US":
+        is_us_wine = (wine_country or "").strip().lower() in ("usa", "united states", "미국")
+        return round(price_usd * (1.0 if is_us_wine else US_IMPORT_MARGIN_FACTOR), 2)
+    if mc in EU_UK_MARKETS:
+        return round(price_usd / EU_VAT_DIVISOR, 2)
+    return round(price_usd, 2)
+
+
+def describe_vivino_adjustment(market_country: str | None, wine_country: str | None) -> str:
+    mc = (market_country or "US").upper()
+    if mc == "KR":
+        return "한국 마켓 가격(국내 세금 포함)이라 해외가로 사용하지 않음"
+    if mc == "US":
+        if (wine_country or "").strip().lower() in ("usa", "united states", "미국"):
+            return "미국 마켓 · 미국 와인 → 보정 없음"
+        return "미국 마켓 · 수입 유통마진 보정 ×0.82"
+    if mc in EU_UK_MARKETS:
+        return f"{mc} 마켓 · 부가세 20% 제외 ÷1.20"
+    return f"{mc} 마켓 · 보정 없음"
 
 
 def _norm_tokens(text: str) -> set[str]:
@@ -453,19 +497,21 @@ async def fetch_vivino_enrichment(
         data.vivino_price_basis = price_basis
         usd_rate = float(fx_rates.get("USD", 1380.0))
         mc = (market_country or "US").upper()
-        pure_krw = int(round(usd_price * usd_rate))
-        quote_obj = ReferenceQuote(
-            source_code="vivino_all_vintage_median",
-            label=f"{price_basis} ({mc})",
-            market_country=mc,
-            currency="USD",
-            raw_price_fx=usd_price,
-            ex_tax_krw=pure_krw,
-            adjustment_note=f"{price_basis} · 순수 해외가 기준 (별도 세금·보정 미적용)",
-            matched_title=str(wine_obj.get("name") or v.get("name") or english_name),
-            url=data.vivino_url,
-            is_eu_primary=False,
-        )
+        wine_country = data.country or country_hint
+        adj_usd = adjust_vivino_price_usd(usd_price, mc, wine_country)
+        if adj_usd:
+            quote_obj = ReferenceQuote(
+                source_code="vivino_all_vintage_median",
+                label=f"{price_basis} ({mc})",
+                market_country=mc,
+                currency="USD",
+                raw_price_fx=usd_price,
+                ex_tax_krw=int(round(adj_usd * usd_rate)),
+                adjustment_note=f"{price_basis} · {describe_vivino_adjustment(mc, wine_country)}",
+                matched_title=str(wine_obj.get("name") or v.get("name") or english_name),
+                url=data.vivino_url,
+                is_eu_primary=mc in EU_UK_MARKETS,
+            )
 
     return data, quote_obj
 
@@ -545,13 +591,9 @@ async def enrich_wine_record(
         combined.dotori_sightings = dotori_info.recent_sightings
         if dotori_info.grapes:
             combined.grapes = dotori_info.grapes
-        if dotori_info.sub_region and not combined.sub_region:
-            combined.sub_region = dotori_info.sub_region
 
     # Non-price Korean tasting profile (aromas, food pairing, 5-step style bars) from Wine21
     if w21_meta:
-        if w21_meta.sub_region:
-            combined.sub_region = w21_meta.sub_region
         if w21_meta.grapes and not combined.grapes:
             combined.grapes = w21_meta.grapes
         if w21_meta.tasting_notes:
@@ -568,6 +610,17 @@ async def enrich_wine_record(
             combined.style_body = w21_meta.style_body
         if w21_meta.style_tannin:
             combined.style_tannin = w21_meta.style_tannin
+
+    # Map every source's place string onto the canonical taxonomy (deepest consistent wins).
+    geo = canonicalize_external(viv_data.country, viv_data.region)
+    if dotori_info and dotori_info.sub_region:
+        geo = merge_geo(geo, canonicalize_external(dotori_info.sub_region)) if geo.depth else canonicalize_external(dotori_info.sub_region)
+    if w21_meta and w21_meta.sub_region:
+        geo = merge_geo(geo, canonicalize_external(w21_meta.sub_region)) if geo.depth else canonicalize_external(w21_meta.sub_region)
+    combined.geo = geo
+    combined.country = geo.country
+    combined.region = geo.region
+    combined.sub_region = geo.sub_region
 
     combined.quotes = quotes
     fair_krw, fair_src, fair_conf = compute_fair_ex_tax_krw(quotes)

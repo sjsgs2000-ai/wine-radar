@@ -43,14 +43,31 @@ function showToast(msg) {
   showToast._t = setTimeout(() => el.classList.add("hidden"), 3200);
 }
 
-async function api(url, opts = {}) {
-  const res = await fetch(url, {
-    headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
-    ...opts,
-  });
+const ADMIN_TOKEN_KEY = "wineradar_admin_token";
+
+async function api(url, opts = {}, _retried = false) {
+  const token = localStorage.getItem(ADMIN_TOKEN_KEY);
+  const headers = { "Content-Type": "application/json", ...(opts.headers || {}) };
+  if (token) headers["X-Admin-Token"] = token;
+  const res = await fetch(url, { ...opts, headers });
+  if (res.status === 401 && !_retried) {
+    // Server has ADMIN_TOKEN set: ask once, remember it in this browser, retry
+    const entered = window.prompt("관리자 토큰을 입력하세요 (서버의 ADMIN_TOKEN)");
+    if (entered) {
+      localStorage.setItem(ADMIN_TOKEN_KEY, entered.trim());
+      return api(url, opts, true);
+    }
+  }
   if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(errText || `HTTP ${res.status}`);
+    let msg = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      msg = body.detail || msg;
+    } catch {
+      /* non-JSON error */
+    }
+    if (res.status === 401) localStorage.removeItem(ADMIN_TOKEN_KEY);
+    throw new Error(msg);
   }
   return res.json();
 }
@@ -83,7 +100,7 @@ async function loadSummary() {
   $("#kpi-recommended").textContent = `${k.recommended_count.toLocaleString()}병`;
   $("#kpi-s-grade").textContent = `S등급 강력추천 ${k.s_grade_count.toLocaleString()}병`;
   $("#kpi-compared").textContent = `해외 ${k.benchmarked_count} · 국내 ${k.domestic_matched_count}`;
-  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `평균 해외가 대비 ${k.avg_ws_ratio}배` : "순수 비비노 해외평균가 기준";
+  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `평균 해외가 대비 ${k.avg_ws_ratio}배` : "비비노 마켓 보정 해외가 기준";
   $("#kpi-vintage").textContent = `${k.great_vintage_count.toLocaleString()}병`;
 
   const fx = data.fx_rates || {};
@@ -113,21 +130,51 @@ async function loadSummary() {
   renderStoresGrid(data.stores);
 }
 
+/* Country → Region → Sub-region cascading filter (canonical taxonomy from /api/regions) */
 async function loadRegions() {
   const data = await api("/api/regions");
   state.regionsData = data;
+  const cSel = $("#filter-country");
+  const cur = cSel.value;
+  cSel.innerHTML =
+    `<option value="">전체 국가</option>` +
+    data.countries
+      .map((c) => `<option value="${esc(c.country)}">${esc(c.label)} (${c.cnt})</option>`)
+      .join("") +
+    (data.unknown_count ? `<option value="__unknown__">산지 미확인 (${data.unknown_count})</option>` : "");
+  cSel.value = data.countries.some((c) => c.country === cur) || cur === "__unknown__" ? cur : "";
+  populateRegionOptions();
+}
 
-  const regSel = $("#filter-region");
-  regSel.innerHTML = `<option value="">전체 산지</option>` +
-    data.regions
-      .map((r) => `<option value="${esc(r.region)}">${esc(r.country || "")} · ${esc(r.region)} (${r.cnt})</option>`)
-      .join("");
+function selectedCountryNode() {
+  const c = $("#filter-country").value;
+  return (state.regionsData?.countries || []).find((x) => x.country === c) || null;
+}
 
-  const subSel = $("#filter-subregion");
-  subSel.innerHTML = `<option value="">전체 세부 산지</option>` +
-    data.sub_regions
-      .map((sr) => `<option value="${esc(sr.sub_region)}">${esc(sr.sub_region)} (${sr.cnt})</option>`)
-      .join("");
+function populateRegionOptions() {
+  const rSel = $("#filter-region");
+  const cur = rSel.value;
+  const cn = selectedCountryNode();
+  const regions = cn ? cn.regions : [];
+  rSel.innerHTML =
+    `<option value="">전체 지역</option>` +
+    regions.map((r) => `<option value="${esc(r.region)}">${esc(r.label)} (${r.cnt})</option>`).join("");
+  rSel.disabled = !regions.length;
+  rSel.value = regions.some((r) => r.region === cur) ? cur : "";
+  populateSubRegionOptions();
+}
+
+function populateSubRegionOptions() {
+  const sSel = $("#filter-subregion");
+  const cur = sSel.value;
+  const cn = selectedCountryNode();
+  const rn = cn ? cn.regions.find((r) => r.region === $("#filter-region").value) : null;
+  const subs = rn ? rn.sub_regions : [];
+  sSel.innerHTML =
+    `<option value="">전체 세부 산지</option>` +
+    subs.map((s) => `<option value="${esc(s.sub_region)}">${esc(s.label)} (${s.cnt})</option>`).join("");
+  sSel.disabled = !subs.length;
+  sSel.value = subs.some((s) => s.sub_region === cur) ? cur : "";
 }
 
 /* ---------- Recommendations Feed ---------- */
@@ -154,6 +201,7 @@ function buildRecsQuery() {
   const q = $("#filter-q").value.trim();
   if (q) params.set("q", q);
   if ($("#filter-store").value) params.set("store", $("#filter-store").value);
+  if ($("#filter-country").value) params.set("country", $("#filter-country").value);
   if ($("#filter-region").value) params.set("region", $("#filter-region").value);
   if ($("#filter-subregion").value) params.set("sub_region", $("#filter-subregion").value);
   if ($("#filter-type").value) params.set("wine_type", $("#filter-type").value);
@@ -199,9 +247,9 @@ function renderWineCard(item) {
          </span>
        </div>`
     : `<div class="pc-col">
-         <span class="pc-label">도토리·어쏨 국내가</span>
-         <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">국내 기록 없음</span>
-         <span class="pc-sub">상세에서 조회·제보</span>
+         <span class="pc-label">국내가 비교</span>
+         <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">비교 데이터 없음</span>
+         <span class="pc-sub">상세에서 어쏨·도토리 가격 입력</span>
        </div>`;
 
   const ovHtml = item.benchmark_krw
@@ -219,7 +267,7 @@ function renderWineCard(item) {
        </div>`;
 
   const aromas = (item.aroma_tags || []).slice(0, 3);
-  const regionLabel = item.sub_region || [item.country, item.region].filter(Boolean).join(" > ") || "산지 정보 확인";
+  const regionLabel = item.geo_path_label || "산지 미확인";
 
   return `
     <article class="wine-card ${item.in_stock ? "" : "sold-out"}" data-offer-id="${item.id}">
@@ -374,7 +422,7 @@ async function openWineModal(offerId) {
 
   const d = await api(`/api/offers/${offerId}`);
   const sb = d.score_breakdown || {};
-  const domRef = d.domestic_street_krw || d.domestic_price_krw;
+  const domRef = d.domestic_street_krw;
   const domLinks = d.domestic_links || {};
 
   body.innerHTML = `
@@ -424,7 +472,7 @@ async function openWineModal(offerId) {
           <a class="btn btn-subtle" href="${esc(d.vivino_search_url)}" target="_blank" rel="noopener">비비노 ↗</a>
           <a class="btn btn-subtle" href="${esc(d.winesearcher_url)}" target="_blank" rel="noopener">와인서처(해외) ↗</a>
           <a class="btn btn-subtle" href="${esc(domLinks.dotori_url || "#")}" target="_blank" rel="noopener">도토리와인 ↗</a>
-          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.com/")}" target="_blank" rel="noopener">어쏨가이드 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드에서 검색 ↗</a>
         </div>
       </div>
     </div>
@@ -446,7 +494,7 @@ async function openWineModal(offerId) {
       <h4>와인 상세 프로필 · 빈티지 차트 · 테이스팅 노트</h4>
       <div class="meta-kv-grid" style="margin-bottom:12px">
         <div class="meta-kv"><span>생산자 (Producer)</span><strong>${esc(d.producer || "정보 없음")}</strong></div>
-        <div class="meta-kv"><span>국가 / 세부 산지</span><strong>${esc([d.country, d.sub_region || d.region].filter(Boolean).join(" > ") || "정보 없음")}</strong></div>
+        <div class="meta-kv"><span>국가 › 지역 › 세부 산지</span><strong>${esc(d.geo_path_label || "산지 미확인")}</strong></div>
         <div class="meta-kv"><span>주요 품종 (Grapes)</span><strong>${esc(d.grapes || "정보 없음")}</strong></div>
         <div class="meta-kv"><span>빈티지 차트 · 음용적기</span><strong>${d.vintage_score ? `${d.vintage} (${d.vintage_score}점 ${d.vintage_grade}) · ${d.drink_window || ""}` : esc(d.vintage_note || "정보 없음")}</strong></div>
       </div>
@@ -465,10 +513,12 @@ async function openWineModal(offerId) {
 
     <!-- Domestic Price Sightings (Dotori / Asommguide Style) -->
     <div class="modal-section">
-      <h4>🇰🇷 국내 실구매가 비교 · 직접 제보 (어쏨·도토리·마트/샵)</h4>
+      <h4>🇰🇷 국내 실구매가 비교 · 직접 입력 (어쏨가이드·마트/샵)</h4>
+      <p class="small muted" style="margin:0 0 8px">국내가는 비교용입니다. 입력값이 있으면 입력값(최근 10건 중앙값)을, 없으면 도토리와인 평균을 씁니다. 와인21 가격은 쓰지 않습니다.
+        <a href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드에서 이 와인 검색 ↗</a></p>
       <form id="domestic-report-form" class="form-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <select id="dom-channel" style="flex:1 1 150px">
-          <option value="도토리/어쏨 시세">도토리·어쏨 시세</option>
+          <option value="어쏨가이드">어쏨가이드</option>
           <option value="코스트코">코스트코</option>
           <option value="와인앤모어">와인앤모어</option>
           <option value="바틀벙커/이마트">바틀벙커·이마트</option>
@@ -521,14 +571,14 @@ async function openWineModal(offerId) {
     btn.textContent = "조회 중…";
     try {
       await api(`/api/wines/${d.wine_id}/enrich`, { method: "POST" });
-      showToast("비비노 해외가 + 와인21 국내가·테이스팅 노트를 업데이트했습니다!");
+      showToast("비비노 해외가 · 도토리 국내가 · 테이스팅 노트를 업데이트했습니다!");
       await openWineModal(offerId);
       loadRecommendations();
       loadSummary();
     } catch (err) {
       showToast(`조회 실패: ${err.message}`);
       btn.disabled = false;
-      btn.textContent = "🔄 비비노·와인21 실시간 조회";
+      btn.textContent = "🔄 비비노·도토리 실시간 조회";
     }
   });
 
@@ -670,8 +720,19 @@ function initEvents() {
     }, 260);
   });
 
+  $("#filter-country").addEventListener("change", () => {
+    $("#filter-region").value = "";
+    $("#filter-subregion").value = "";
+    populateRegionOptions();
+  });
+  $("#filter-region").addEventListener("change", () => {
+    $("#filter-subregion").value = "";
+    populateSubRegionOptions();
+  });
+
   [
     "#filter-store",
+    "#filter-country",
     "#filter-region",
     "#filter-subregion",
     "#filter-type",
@@ -694,8 +755,10 @@ function initEvents() {
   $("#btn-reset-filters").addEventListener("click", () => {
     $("#filter-q").value = "";
     $("#filter-store").value = "";
+    $("#filter-country").value = "";
     $("#filter-region").value = "";
     $("#filter-subregion").value = "";
+    populateRegionOptions();
     $("#filter-type").value = "";
     $("#filter-grade").value = "";
     $("#filter-max-price").value = "";

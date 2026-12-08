@@ -6,6 +6,8 @@ from dataclasses import dataclass, field
 import re
 import unicodedata
 
+from app.services.geography import match_text
+
 
 @dataclass
 class NormalizedWine:
@@ -38,8 +40,8 @@ NON_WINE_KEYWORDS = (
     "whisky", "whiskey", "scotch", "bourbon", "cognac", "armagnac", "calvados",
     "brandy", "tequila", "mezcal", "rum", "gin", "vodka", "sake", "shochu",
     "glass", "decanter", "opener", "corkscrew", "stopper", "coravin", "zalto",
-    "riedel", "gabriel", "위스키", "스카치", "버번", "꼬냑", "코냑", "브랜디",
-    "아르마냑", "칼바도스", "사케", "글라스", "잔", "디캔터", "오프너", "코라빈",
+    "riedel", "gabriel glas", "위스키", "스카치", "버번", "꼬냑", "코냑", "브랜디",
+    "아르마냑", "칼바도스", "사케", "글라스", "와인잔", "디캔터", "오프너", "코라빈",
     "테이스팅 박스", "tasting box", "아이스팩", "보관 서비스", "배송비", "스티로폼",
     "뽑기", "티켓", "럭키박스", "럭키드로우", "lucky draw", "raffle", "ticket",
     "개인결제", "차액결제", "추가결제", "보관료", "셀러링", "선물포장", "쇼핑백",
@@ -56,92 +58,6 @@ TYPE_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
     ("Dessert", ("sauternes", "소테른", "barsac", "tokaji", "auslese", "beerenauslese", "tba", "eiswein", "icewine", "port", "포트", "sherry", "madeira", "vin jaune", "디저트", "주정강화")),
     ("White", ("blanc", "블랑", "white", "화이트", "chardonnay", "샤르도네", "샤도네이", "riesling", "리슬링", "sauvignon blanc", "소비뇽 블랑", "chenin", "슈냉", "chablis", "샤블리", "meursault", "뫼르소", "puligny", "퓔리니", "chassagne", "샤사뉴", "montrachet", "몽라쉐", "corton-charlemagne", "pouilly", "sancerre", "aligote", "알리고떼", "muskateller", "gringet", "weissburgunder", "pinot blanc", "pinot gris", "gewurztraminer", "viognier", "roussanne", "marsanne", "savagnin")),
     ("Red", ("rouge", "루주", "루즈", "red", "레드", "pinot noir", "피노 누아", "피노누아", "cabernet", "카베르네", "까베르네", "merlot", "메를로", "syrah", "shiraz", "시라", "쉬라즈", "nebbiolo", "네비올로", "barolo", "바롤로", "barbaresco", "바르바레스코", "brunello", "브루넬로", "bdm", "sangiovese", "산지오베제", "grenache", "gamay", "가메", "bordeaux", "보르도", "pauillac", "margaux", "마고", "pomerol", "포므롤", "saint-julien", "saint-estephe", "pessac", "gevrey", "쥬브레", "vosne", "본 로마네", "chambolle", "샹볼", "morey", "nuits-saint", "pommard", "포마르", "volnay", "볼네", "cote-rotie", "코트 로티", "hermitage", "에르미타주", "chateauneuf", "샤토뇌프", "샤또네프", "rioja", "리오하", "ribera", "chianti", "키안티", "toscana", "토스카나", "malbec", "tempranillo")),
-]
-
-# Fine-grained sub-region rules: (country, region, sub_region_label, default_grape, keywords)
-SUB_REGION_HINTS: list[tuple[str, str, str, str | None, tuple[str, ...]]] = [
-    # Burgundy — Côte de Nuits
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 쥬브레 샹베르탱 (Gevrey-Chambertin)", "피노 누아 (Pinot Noir)", ("gevrey-chambertin", "gevrey chambertin", "쥬브레 샹베르탱", "쥬브레-샹베르탱", "chambertin", "샹베르탱")),
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 본 로마네 (Vosne-Romanée)", "피노 누아 (Pinot Noir)", ("vosne-romanee", "vosne romanee", "vosne-romanée", "본 로마네", "본-로마네", "echezeaux", "에셰조", "richebourg", "리슈부르", "romanee", "로마네")),
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 샹볼 뮈지니 (Chambolle-Musigny)", "피노 누아 (Pinot Noir)", ("chambolle-musigny", "chambolle musigny", "샹볼 뮈지니", "샹볼-뮈지니", "musigny", "뮈지니", "bonnes-mares", "본 마르")),
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 모레 생 드니 (Morey-Saint-Denis)", "피노 누아 (Pinot Noir)", ("morey-saint-denis", "morey saint denis", "모레 생 드니", "clos de la roche", "클로 드 라 로슈", "끌로 드 라 로슈", "clos saint-denis", "clos de tart")),
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 뉘 생 조르주 (Nuits-Saint-Georges)", "피노 누아 (Pinot Noir)", ("nuits-saint-georges", "nuits saint georges", "뉘 생 조르주", "뉘-생-조르주")),
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 부조 (Vougeot)", "피노 누아 (Pinot Noir)", ("clos de vougeot", "clos vougeot", "vougeot", "클로 부조", "끌로 부조")),
-    ("France", "Burgundy", "꼬뜨 드 뉘 · 마르사네·픽상 (Marsannay/Fixin)", "피노 누아 (Pinot Noir)", ("marsannay", "마르사네", "fixin", "픽상")),
-    # Burgundy — Côte de Beaune
-    ("France", "Burgundy", "꼬뜨 드 본 · 뫼르소 (Meursault)", "샤르도네 (Chardonnay)", ("meursault", "뫼르소")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 퓔리니 몽라쉐 (Puligny-Montrachet)", "샤르도네 (Chardonnay)", ("puligny-montrachet", "puligny montrachet", "퓔리니 몽라쉐", "퓔리니-몽라쉐", "puligny")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 샤사뉴 몽라쉐 (Chassagne-Montrachet)", "샤르도네 (Chardonnay)", ("chassagne-montrachet", "chassagne montrachet", "샤사뉴 몽라쉐", "샤사뉴-몽라쉐", "chassagne")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 몽라쉐 그랑크뤼 (Montrachet)", "샤르도네 (Chardonnay)", ("batard-montrachet", "chevalier-montrachet", "montrachet", "몽라쉐")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 꼬르통 (Corton)", "피노 누아 / 샤르도네", ("corton-charlemagne", "꼬르통 샤를마뉴", "aloxe-corton", "corton", "꼬르통")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 포마르 (Pommard)", "피노 누아 (Pinot Noir)", ("pommard", "포마르")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 볼네 (Volnay)", "피노 누아 (Pinot Noir)", ("volnay", "볼네")),
-    ("France", "Burgundy", "꼬뜨 드 본 · 본·사비니 (Beaune/Savigny)", "피노 누아 / 샤르도네", ("savigny-les-beaune", "사비니 레 본", "chorey-les-beaune", "beaune 1er", "본 프리미에")),
-    ("France", "Burgundy", "샤블리 (Chablis)", "샤르도네 (Chardonnay)", ("chablis", "샤블리")),
-    ("France", "Burgundy", "마코네 · 푸이 퓌세 (Mâconnais)", "샤르도네 (Chardonnay)", ("pouilly-fuisse", "pouilly-fuissé", "푸이 퓌세", "saint-veran", "생 베랑", "macon", "마콩")),
-    # Bordeaux
-    ("France", "Bordeaux", "보르도 좌안 · 포이약 (Pauillac)", "카베르네 소비뇽, 메를로", ("pauillac", "포이약", "뽀이약", "lafite", "라피트", "latour", "라투르", "mouton", "무통", "lynch-bages", "lynch bages", "린치 바쥬", "pichon", "피숑", "pontet-canet", "퐁테 카네")),
-    ("France", "Bordeaux", "보르도 좌안 · 마고 (Margaux)", "카베르네 소비뇽, 메를로", ("margaux", "마고", "palmer", "팔머", "giscours", "지스쿠르", "rauza")),
-    ("France", "Bordeaux", "보르도 좌안 · 생 줄리앙 (Saint-Julien)", "카베르네 소비뇽, 메를로", ("saint-julien", "st-julien", "st julien", "생 줄리앙", "leoville", "레오빌", "ducru", "뒤크뤼", "beychevelle", "베이슈벨", "talbot", "탈보")),
-    ("France", "Bordeaux", "보르도 좌안 · 생 테스테프 (Saint-Estèphe)", "카베르네 소비뇽, 메를로", ("saint-estephe", "saint-estèphe", "st-estephe", "생 테스테프", "cos d'estournel", "꼬스 데스뚜르넬", "calon-segur", "calon segur", "칼롱 세귀르", "montrose", "몽로즈")),
-    ("France", "Bordeaux", "보르도 좌안 · 페삭 레오냥 (Pessac-Léognan)", "카베르네 소비뇽, 메를로", ("pessac-leognan", "pessac-léognan", "pessac", "페삭", "haut-brion", "오 브리옹", "mission haut-brion", "smith haut lafitte", "pape clement", "domaine de chevalier")),
-    ("France", "Bordeaux", "보르도 우안 · 포므롤 (Pomerol)", "메를로, 카베르네 프랑", ("pomerol", "포므롤", "petrus", "페트뤼스", "evangile", "레방질", "conseillante", "vieux chateau certan", "clinet", "l'eglise-clinet")),
-    ("France", "Bordeaux", "보르도 우안 · 생테밀리옹 (Saint-Émilion)", "메를로, 카베르네 프랑", ("saint-emilion", "saint-émilion", "st-emilion", "생테밀리옹", "생 테밀리옹", "cheval blanc", "슈발 블랑", "ausone", "오존", "angelus", "앙젤뤼스", "pavie", "파비", "f 투자", "canon", "figeac", "피작")),
-    ("France", "Bordeaux", "보르도 · 소테른 (Sauternes)", "세미용, 소비뇽 블랑", ("sauternes", "소테른", "barsac", "yquem", "디켐", "rieussec", "suduiraut", "climens")),
-    # Champagne
-    ("France", "Champagne", "샹파뉴 · 꼬뜨 데 블랑 (Côte des Blancs)", "샤르도네 (Chardonnay)", ("blanc de blancs", "블랑 드 블랑", "avize", "아비즈", "mesnil", "메닐", "cramant", "크라망", "salon", "살롱", "selosse", "셀로스", "pierre peters", "larmandier")),
-    ("France", "Champagne", "샹파뉴 · 몽타뉴 드 랭스 (Montagne de Reims)", "피노 누아, 샤르도네", ("ambonnay", "앙보네", "bouzy", "부지", "verzenay", "egly-ouriet", "에글리", "krug", "크룩", "bollinger", "볼랭저", "dom perignon", "돔 페리뇽", "cristal", "크리스탈")),
-    ("France", "Champagne", "샹파뉴 · 발레 드 라 마른 (Vallée de la Marne)", "피노 뫼니에, 피노 누아", ("vallée de la marne", "vallee de la marne", "prevost", "프레보", "lahaye", "meunier", "뫼니에")),
-    ("France", "Champagne", "샹파뉴 · 꼬뜨 데 바 (Côte des Bar)", "피노 누아 (Pinot Noir)", ("côte des bar", "cote des bar", "aube", "ruppert-leroy", "cedric bouchard", "세드릭 부샤르")),
-    # Rhône
-    ("France", "Rhône", "북부 론 · 꼬뜨 로티 (Côte-Rôtie)", "시라 (Syrah)", ("cote-rotie", "côte-rôtie", "cote rotie", "코트 로티", "꼬뜨 로티", "jamet", "자메", "guigal")),
-    ("France", "Rhône", "북부 론 · 에르미타주 (Hermitage)", "시라 (Syrah)", ("hermitage", "에르미타주", "chave", "샤브")),
-    ("France", "Rhône", "북부 론 · 코르나스·생조셉 (Cornas/St-Joseph)", "시라 (Syrah)", ("cornas", "코르나스", "saint-joseph", "생 조셉", "alain voge", "clape")),
-    ("France", "Rhône", "남부 론 · 샤토뇌프 뒤 파프 (Châteauneuf-du-Pape)", "그르나슈, 시라, 무르베드르", ("chateauneuf-du-pape", "châteauneuf-du-pape", "chateauneuf", "샤토뇌프", "샤또네프", "beaucastel", "보카스텔", "rayas", "라야스")),
-    # Loire / Alsace / Jura
-    ("France", "Loire", "루아르 · 상세르·푸이 퓌메 (Sancerre/Pouilly-Fumé)", "소비뇽 블랑 (Sauvignon Blanc)", ("sancerre", "상세르", "pouilly-fume", "pouilly-fumé", "푸이 퓌메", "dagueneau", "다그노")),
-    ("France", "Loire", "루아르 · 부브레·소뮈르 (Vouvray/Saumur)", "슈냉 블랑 / 카베르네 프랑", ("vouvray", "부브레", "saumur", "소뮈르", "chinon", "시농", "clos rougeard")),
-    ("France", "Jura", "쥐라 · 아르부아·샤토 샬롱 (Arbois/Jura)", "샤르도네, 사바냥, 풀사르", ("arbois", "아르부아", "ganevat", "가느바", "labet", "라베", "overnoj", "dolomies", "돌로미", "jura", "쥐라")),
-    ("France", "Alsace", "알자스 (Alsace Grand Cru)", "리슬링, 게뷔르츠트라미너", ("alsace", "알자스", "trimbach", "트림바크", "zind-humbrecht")),
-    # Italy
-    ("Italy", "Piedmont", "피에몬테 · 바롤로 (Barolo DOCG)", "네비올로 (Nebbiolo)", ("barolo", "바롤로", "monfortino", "cannubi", "bussia", "serralunga")),
-    ("Italy", "Piedmont", "피에몬테 · 바르바레스코 (Barbaresco DOCG)", "네비올로 (Nebbiolo)", ("barbaresco", "바르바레스코", "asili", "rabaja", "produttori del barbaresco")),
-    ("Italy", "Piedmont", "피에몬테 · 랑게·알바 (Langhe/Alba)", "네비올로 / 바르베라", ("langhe", "랑게", "barbera d'alba", "dolcetto")),
-    ("Italy", "Tuscany", "토스카나 · 몬탈치노 (Brunello di Montalcino)", "산지오베제 (Sangiovese)", ("brunello", "브루넬로", "montalcino", "몬탈치노", "bdm", "biondi-santi", "soldera", "caparzo")),
-    ("Italy", "Tuscany", "토스카나 · 볼게리 (Bolgheri / Super Tuscan)", "카베르네 소비뇽, 메를로, 카베르네 프랑", ("bolgheri", "볼게리", "sassicaia", "사시카이아", "ornellaia", "오르넬라이아", "masseto", "마세토", "tignanello", "티냐넬로", "solaia", "솔라이아", "guado al tasso")),
-    ("Italy", "Tuscany", "토스카나 · 키안티 클라시코 (Chianti Classico)", "산지오베제 (Sangiovese)", ("chianti classico", "키안티 클라시코", "chianti", "키안티", "cepparello", "체파렐로", "flaccianello")),
-    # USA
-    ("USA", "California", "캘리포니아 · 나파밸리 (Napa Valley)", "카베르네 소비뇽 (Cabernet Sauvignon)", ("napa valley", "napa", "나파", "oakville", "오크빌", "rutherford", "러더포드", "stags leap", "opus one", "오퍼스 원", "harlan", "spottswoode", "스파츠우드", "montelena", "dominus", "인시그니아", "insignia", "caymus", "케이머스", "shafer", "셰이퍼", "silver oak")),
-    ("USA", "California", "캘리포니아 · 소노마 코스트 (Sonoma Coast)", "피노 누아 / 샤르도네", ("sonoma", "소노마", "russian river", "러시안 리버", "aubert", "오베르", "kistler", "키슬러", "marcassin", "paul hobbs", "폴 홉스")),
-    ("USA", "California", "캘리포니아 · 산타 크루즈·파소 로블스", "카베르네 소비뇽 / 시라", ("santa cruz", "ridge", "monte bello", "paso robles", "saxum", "sine qua non")),
-    ("USA", "Oregon", "오레곤 · 윌라멧 밸리 (Willamette Valley)", "피노 누아 (Pinot Noir)", ("willamette", "윌라멧", "oregon", "오레곤", "dundee hills", "eola-amity")),
-    # Spain / Germany / Australia
-    ("Spain", "Spain", "스페인 · 리오하 (Rioja)", "템프라니요 (Tempranillo)", ("rioja", "리오하", "lopez de heredia", "tondonia", "muga", "marques de murrieta")),
-    ("Spain", "Spain", "스페인 · 리베라 델 두에로 (Ribera del Duero)", "템프라니요 (Tempranillo)", ("ribera del duero", "리베라 델 두에로", "vega sicilia", "베가 시실리아", "unico", "alion", "알리온", "pingus", "핑구스")),
-    ("Spain", "Spain", "스페인 · 프리오랏 (Priorat)", "가르나차, 카리녜나", ("priorat", "프리오랏", "clos mogador", "l'ermita", "alvaro palacios")),
-    ("Germany", "Germany", "독일 · 모젤 (Mosel)", "리슬링 (Riesling)", ("mosel", "모젤", "egon muller", "jj prum", "prüm", "bernkastel", "wehlener", "scharzhofberger")),
-    ("Germany", "Germany", "독일 · 라인가우·팔츠 (Rheingau/Pfalz)", "리슬링 / 슈페트부르군더", ("rheingau", "라인가우", "pfalz", "팔츠", "rheinhessen", "keller", "robert weil", "로버트 바일", "jülg")),
-    ("Australia", "Australia", "호주 · 바로사 밸리 (Barossa Valley)", "쉬라즈 (Shiraz)", ("barossa", "바로사", "torbreck", "runrig", "penfolds", "grange", "henschke")),
-]
-
-REGION_HINTS: list[tuple[str, str, tuple[str, ...]]] = [
-    ("France", "Burgundy", ("burgundy", "bourgogne", "부르고뉴", "cote de nuits", "cote de beaune", "꼬뜨")),
-    ("France", "Bordeaux", ("bordeaux", "보르도", "medoc", "메독", "haut-medoc", "graves", "그라브")),
-    ("France", "Champagne", ("champagne", "샴페인", "샹파뉴")),
-    ("France", "Rhône", ("rhone", "rhône", "론")),
-    ("France", "Jura", ("jura", "쥐라")),
-    ("France", "Loire", ("loire", "루아르")),
-    ("France", "Alsace", ("alsace", "알자스")),
-    ("Italy", "Piedmont", ("piedmont", "piemonte", "피에몬테")),
-    ("Italy", "Tuscany", ("tuscany", "toscana", "토스카나")),
-    ("USA", "California", ("california", "캘리포니아")),
-    ("USA", "Oregon", ("oregon", "오레곤")),
-    ("Germany", "Germany", ("germany", "독일")),
-    ("Austria", "Austria", ("austria", "오스트리아", "steiermark", "wachau", "tscheppe")),
-    ("Spain", "Spain", ("spain", "스페인")),
-    ("Australia", "Australia", ("australia", "호주")),
-    ("Japan", "Japan", ("japan", "일본", "hokkaido", "홋카이도", "yamanashi", "야마나시", "nagano", "나가노")),
-    ("South Africa", "South Africa", ("south africa", "남아프리카", "stellenbosch", "swartland")),
 ]
 
 GRAPE_PATTERNS: list[tuple[str, tuple[str, ...]]] = [
@@ -182,8 +98,46 @@ AROMA_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
 
 
 def _strip_accents(text: str) -> str:
-    nfkd = unicodedata.normalize("NFKD", text)
-    return "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    """Remove Latin accents but keep Hangul syllables intact (NFKD splits them into jamo)."""
+    nfkd = unicodedata.normalize("NFKD", text or "")
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return unicodedata.normalize("NFC", stripped)
+
+
+_LATIN_KW_CACHE: dict[str, re.Pattern[str]] = {}
+
+
+def kw_in(text_low: str, kw: str) -> bool:
+    """Keyword test that respects word boundaries for Latin keywords.
+
+    Plain substring tests caused false hits such as "red" in "Alfred", "port" in
+    "Portugal", "gin" in "original" or "rum" in "Brumont". Korean keywords keep
+    substring semantics because Korean product names are often written without spaces.
+    """
+    if re.search(r"[가-힣]", kw):
+        return kw in text_low
+    pat = _LATIN_KW_CACHE.get(kw)
+    if pat is None:
+        body = re.escape(kw.strip())
+        pat = re.compile(rf"(?<![a-z0-9]){body}(?![a-z0-9])")
+        _LATIN_KW_CACHE[kw] = pat
+    return bool(pat.search(text_low))
+
+
+_GENERIC_LATIN_TOKENS = {
+    "1er", "cru", "grand", "premier", "brut", "nature", "extra", "nv", "vintage", "reserve",
+    "riserva", "docg", "doc", "aoc", "aop", "igt", "blanc", "rouge", "rose", "red", "white",
+    "magnum", "ml", "cl", "vv", "vieilles", "vignes", "de", "du", "la", "le", "les", "et",
+    "owc", "oc", "classe", "superiore", "gran", "selezione",
+}
+
+
+def _has_distinct_latin_name(latin: str) -> bool:
+    toks = [
+        t for t in re.findall(r"[a-z][a-z'\-]+", _strip_accents(latin).lower())
+        if t not in _GENERIC_LATIN_TOKENS and len(t) >= 3
+    ]
+    return len(toks) >= 2
 
 
 def _contains_korean(text: str) -> bool:
@@ -244,30 +198,22 @@ def _detect_wine_type(text: str, raw_type: str | None = None) -> str:
             return "Dessert"
     for wtype, keywords in TYPE_PATTERNS:
         for kw in keywords:
-            if kw in combined:
+            if kw_in(combined, kw):
                 return wtype
     return "Unknown"
 
 
-def _detect_region_hierarchy(text: str) -> tuple[str | None, str | None, str | None, str | None]:
-    """Return (country, region, sub_region, default_grape)."""
-    low = text.lower()
-    for country, region, sub_region, default_grape, keywords in SUB_REGION_HINTS:
-        for kw in keywords:
-            if kw in low:
-                return country, region, sub_region, default_grape
-    for country, region, keywords in REGION_HINTS:
-        for kw in keywords:
-            if kw in low:
-                return country, region, None, None
-    return None, None, None, None
+def _detect_region_hierarchy(title: str, body: str | None = None) -> tuple[str | None, str | None, str | None, str | None]:
+    """Return canonical (country, region, sub_region, default_grape) from the taxonomy."""
+    gm = match_text(title, body)
+    return gm.country, gm.region, gm.sub_region, gm.default_grape
 
 
 def _detect_grapes(text: str, default_grape: str | None, wine_type: str, region: str | None) -> str | None:
     low = text.lower()
     found: list[str] = []
     for label, keywords in GRAPE_PATTERNS:
-        if any(kw in low for kw in keywords):
+        if any(kw_in(low, kw) for kw in keywords):
             found.append(label)
     if found:
         return ", ".join(found[:3])
@@ -413,10 +359,11 @@ def normalize_wine(
     full_text = f"{raw_title} {vendor or ''} {' '.join(tags or [])}"
     low_title = raw_title.lower()
 
-    is_non_wine = any(kw in low_title or kw in (raw_type or "").lower() for kw in NON_WINE_KEYWORDS)
-    is_group_buy = any(k in low_title for k in ("공동구매", "공구", "pick", "사전예약", "예약"))
+    low_raw_type = (raw_type or "").lower()
+    is_non_wine = any(kw_in(low_title, kw) or kw_in(low_raw_type, kw) for kw in NON_WINE_KEYWORDS)
+    is_group_buy = any(kw_in(low_title, k) for k in ("공동구매", "공구", "pick", "사전예약", "예약"))
     is_label_damaged = any(k in low_title for k in ("라벨 손상", "레이블 불량", "라벨 불량", "damaged label", "label damage"))
-    is_flash_sale = any(k in low_title for k in ("특가", "데일리픽", "세일", "할인", "sale", "special"))
+    is_flash_sale = any(kw_in(low_title, k) for k in ("특가", "데일리픽", "세일", "할인", "sale", "special"))
 
     cleaned_title = PROMO_BRACKET_RE.sub("", raw_title).strip()
     cleaned_title = re.sub(r"^\s*[-·:|/]+\s*", "", cleaned_title).strip()
@@ -436,7 +383,7 @@ def normalize_wine(
     volume_ml = _detect_volume_ml(f"{raw_title} {body_head[:300]}")
     wine_type = _detect_wine_type(f"{cleaned_title} {body_head[:400]}", raw_type=raw_type)
     country, region, sub_region, default_grape = _detect_region_hierarchy(
-        f"{cleaned_title} {vendor or ''} {body_head}"
+        f"{cleaned_title} {vendor or ''}", body_head
     )
     grapes = _detect_grapes(f"{cleaned_title} {body_head}", default_grape, wine_type, region)
     tasting_notes, aroma_tags = _extract_tasting_notes_and_aromas(
@@ -460,7 +407,9 @@ def normalize_wine(
         else:
             latin = re.sub(r"[가-힣]+", " ", cleaned_title)
             latin = re.sub(r"\s+", " ", latin).strip()
-            english_name = latin if len(latin) >= 6 else cleaned_title
+            # Only trust the Latin fragment when it names the wine itself. Fragments such as
+            # "1er Cru 2019" or "Brut NV" are shared by many wines and would merge them.
+            english_name = latin if _has_distinct_latin_name(latin) else cleaned_title
     else:
         english_name = cleaned_title
 

@@ -71,6 +71,7 @@ CREATE TABLE IF NOT EXISTS wines (
     domestic_price_source TEXT,
     domestic_price_url TEXT,
     domestic_updated_at TEXT,
+    dotori_price_avg_krw INTEGER,
     rp_score INTEGER,
     js_score INTEGER,
     ws_critic_score INTEGER,
@@ -200,6 +201,13 @@ CREATE TABLE IF NOT EXISTS alert_settings (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_offers_last_seen ON offers(store_code, last_seen_at);
+
 CREATE TABLE IF NOT EXISTS collection_runs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at TEXT NOT NULL,
@@ -242,6 +250,7 @@ WINE_MIGRATION_COLUMNS = [
     ("domestic_price_source", "TEXT"),
     ("domestic_price_url", "TEXT"),
     ("domestic_updated_at", "TEXT"),
+    ("dotori_price_avg_krw", "INTEGER"),
 ]
 
 OFFER_MIGRATION_COLUMNS = [
@@ -271,6 +280,7 @@ def init_db(db_path: Path | None = None) -> Path:
                 conn.execute(f"ALTER TABLE offers ADD COLUMN {col_name} {col_type}")
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_wines_sub_region ON wines(sub_region)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_wines_country ON wines(country)")
         conn.commit()
     finally:
         conn.close()

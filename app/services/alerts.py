@@ -70,9 +70,37 @@ def get_alert_settings() -> dict[str, Any]:
         }
 
 
+SECRET_FIELDS = ("telegram_bot_token", "discord_webhook_url")
+MASK_CHAR = "•"
+
+
+def mask_secret(value: str | None) -> str:
+    """Show only the last 4 characters of a secret (bot token / webhook URL)."""
+    v = str(value or "")
+    if not v:
+        return ""
+    tail = v[-4:] if len(v) > 8 else ""
+    return MASK_CHAR * 8 + tail
+
+
+def masked_alert_settings() -> dict[str, Any]:
+    s = get_alert_settings()
+    out = dict(s)
+    out["telegram_configured"] = bool(s.get("telegram_bot_token") and s.get("telegram_chat_id"))
+    out["discord_configured"] = bool(s.get("discord_webhook_url"))
+    for f in SECRET_FIELDS:
+        out[f] = mask_secret(s.get(f))
+    return out
+
+
 def save_alert_settings(updates: dict[str, Any]) -> dict[str, Any]:
     current = get_alert_settings()
-    merged = {**current, **{k: v for k, v in updates.items() if v is not None}}
+    clean = {k: v for k, v in updates.items() if v is not None}
+    # A masked value echoed back by the UI means "unchanged"
+    for f in SECRET_FIELDS:
+        if isinstance(clean.get(f), str) and MASK_CHAR in clean[f]:
+            clean.pop(f)
+    merged = {**current, **clean}
     now_iso = _now_iso()
     with get_conn() as conn:
         conn.execute(
@@ -114,13 +142,21 @@ def save_alert_settings(updates: dict[str, Any]) -> dict[str, Any]:
                 now_iso,
             ),
         )
-    return get_alert_settings()
+    return masked_alert_settings()
 
 
 def detect_and_record_alerts(
     previous_state: dict[tuple[str, str], dict[str, Any]],
+    store_codes: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Compare current DB offers against pre-collection state and record new alerts."""
+    """Compare current DB offers against pre-collection state and record new alerts.
+
+    Only offers of ``store_codes`` (the stores collected in this run) are examined, so a
+    quick scan of three stores never reports the other stores' listings as "new".
+    A store with no previous snapshot at all (first collection) produces no "new" alerts.
+    Price drops are judged on the store's own listed price, so exchange-rate drift alone
+    never triggers a price-drop alert.
+    """
     settings = get_alert_settings()
     if not settings["enabled"]:
         return []
@@ -139,6 +175,7 @@ def detect_and_record_alerts(
             SELECT
                 o.id AS offer_id, o.store_code, o.external_id, o.raw_title, o.url,
                 o.landed_krw, o.in_stock, o.is_group_buy, o.is_flash_sale,
+                o.list_price_fx, o.currency,
                 o.buy_score, o.buy_grade, o.benchmark_krw, o.ws_ratio,
                 w.canonical_name, w.vintage, w.vintage_score,
                 wl.target_krw AS wishlist_target_krw
@@ -148,8 +185,12 @@ def detect_and_record_alerts(
             WHERE o.in_stock = 1
             """
         ).fetchall()
+        scope = set(store_codes) if store_codes is not None else None
+        stores_with_history = {k[0] for k in previous_state}
 
         for r in rows:
+            if scope is not None and r["store_code"] not in scope:
+                continue
             key = (r["store_code"], r["external_id"])
             prev = previous_state.get(key)
             store_cfg = STORES.get(r["store_code"])
@@ -158,7 +199,7 @@ def detect_and_record_alerts(
             cur_krw = int(r["landed_krw"])
 
             # 1. Brand-new upload / Instant-buy drop (e.g. TownWine group buy opening)
-            if prev is None and previous_state:
+            if prev is None and r["store_code"] in stores_with_history:
                 is_instant = (
                     r["store_code"] in instant_stores
                     or bool(r["is_group_buy"])
@@ -209,10 +250,17 @@ def detect_and_record_alerts(
                         }
                     )
 
-            # 3. Price drop alert
-            if settings["notify_price_drop"] and prev_krw > 0 and cur_krw < prev_krw:
-                diff = prev_krw - cur_krw
-                pct = round((diff / prev_krw) * 100.0, 1)
+            # 3. Price drop alert — based on the store's listed price (not FX-converted KRW)
+            prev_fx = prev.get("list_price_fx")
+            cur_fx = float(r["list_price_fx"]) if r["list_price_fx"] is not None else None
+            same_currency = prev.get("currency") in (None, r["currency"])
+            if prev_fx and cur_fx and same_currency:
+                listed_drop_pct = (prev_fx - cur_fx) / prev_fx * 100.0 if cur_fx < prev_fx else 0.0
+            else:
+                listed_drop_pct = (prev_krw - cur_krw) / prev_krw * 100.0 if prev_krw > cur_krw > 0 else 0.0
+            if settings["notify_price_drop"] and prev_krw > 0 and listed_drop_pct > 0:
+                pct = round(listed_drop_pct, 1)
+                diff = int(round(prev_krw * listed_drop_pct / 100.0))
                 if pct >= min_drop_pct or diff >= min_drop_krw:
                     created_alerts.append(
                         {

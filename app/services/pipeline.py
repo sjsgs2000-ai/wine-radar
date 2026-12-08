@@ -20,8 +20,10 @@ from app.config import (
 )
 from app.database import get_conn, init_db
 from app.services.alerts import detect_and_record_alerts, dispatch_external_notifications
-from app.services.enrichment import enrich_wine_record
+from app.services.domestic_prices import recompute_domestic_reference
+from app.services.enrichment import adjust_vivino_price_usd, enrich_wine_record
 from app.services.fx import get_cached_fx_rates, refresh_fx_rates
+from app.services.geography import GeoMatch, geo_from_stored, merge_geo
 from app.services.normalizer import normalize_wine
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
@@ -48,7 +50,7 @@ def _snapshot_previous_offer_state(store_codes: list[str]) -> dict[tuple[str, st
     with get_conn() as conn:
         rows = conn.execute(
             f"""
-            SELECT store_code, external_id, landed_krw, in_stock
+            SELECT store_code, external_id, landed_krw, in_stock, list_price_fx, currency
             FROM offers
             WHERE store_code IN ({placeholders})
             """,
@@ -58,6 +60,8 @@ def _snapshot_previous_offer_state(store_codes: list[str]) -> dict[tuple[str, st
         (r["store_code"], r["external_id"]): {
             "landed_krw": int(r["landed_krw"]),
             "in_stock": bool(r["in_stock"]),
+            "list_price_fx": float(r["list_price_fx"]) if r["list_price_fx"] is not None else None,
+            "currency": r["currency"],
         }
         for r in rows
     }
@@ -69,12 +73,18 @@ async def run_collection_pipeline(
     max_items_per_store: int | None = None,
     enrich_limit: int | None = None,
     trigger_type: str = "manual",
+    wait_if_running: bool = False,
 ) -> dict[str, Any]:
-    """Execute end-to-end daily collection across selected wine direct-import sites."""
-    if _pipeline_lock.locked():
+    """Execute end-to-end daily collection across selected wine direct-import sites.
+
+    ``wait_if_running`` lets the daily full collection queue behind a running quick scan
+    instead of being silently skipped.
+    """
+    if _pipeline_lock.locked() and not wait_if_running:
         return {"status": "already_running", "message": "이미 수집 작업이 진행 중입니다."}
 
     async with _pipeline_lock:
+        ensure_geo_backfill()
         init_db()
         target_stores = [s for s in (store_codes or list(STORES.keys())) if s in STORES]
         limit_per_store = MAX_ITEMS_PER_STORE if max_items_per_store is None else max_items_per_store
@@ -106,6 +116,7 @@ async def run_collection_pipeline(
 
             total_collected = 0
             per_store_counts: dict[str, int] = {}
+            fully_listed_stores: list[str] = []
             enrich_candidates: list[tuple[int, str, str, str, int | None, str | None, str | None]] = []
             seen_enrich_wine_ids: set[int] = set()
             now_iso = _now_iso()
@@ -119,6 +130,9 @@ async def run_collection_pipeline(
 
                     store_cfg = STORES[code]
                     count = 0
+                    # A complete (non-truncated) catalog lets us mark vanished listings as sold out.
+                    if res and (limit_per_store <= 0 or len(res) < limit_per_store):
+                        fully_listed_stores.append(code)
                     for raw in res:
                         norm = normalize_wine(
                             raw.raw_title,
@@ -141,12 +155,24 @@ async def run_collection_pipeline(
                         aroma_json = json.dumps(norm.aroma_tags, ensure_ascii=False) if norm.aroma_tags else None
 
                         existing_wine = conn.execute(
-                            "SELECT id, enriched_at, fair_price_krw, domestic_price_krw FROM wines WHERE wine_key = ?",
+                            """
+                            SELECT id, enriched_at, fair_price_krw, domestic_price_krw,
+                                   country, region, sub_region
+                            FROM wines WHERE wine_key = ?
+                            """,
                             (norm.wine_key,),
                         ).fetchone()
 
                         if existing_wine:
                             wine_id = existing_wine["id"]
+                            geo = merge_geo(
+                                GeoMatch(norm.country, norm.region, norm.sub_region),
+                                geo_from_stored(
+                                    existing_wine["country"],
+                                    existing_wine["region"],
+                                    existing_wine["sub_region"],
+                                ),
+                            )
                             conn.execute(
                                 """
                                 UPDATE wines SET
@@ -154,9 +180,9 @@ async def run_collection_pipeline(
                                     korean_name = COALESCE(korean_name, ?),
                                     producer = COALESCE(producer, ?),
                                     wine_type = CASE WHEN wine_type = 'Unknown' THEN ? ELSE wine_type END,
-                                    region = COALESCE(region, ?),
-                                    sub_region = COALESCE(sub_region, ?),
-                                    country = COALESCE(country, ?),
+                                    region = ?,
+                                    sub_region = ?,
+                                    country = ?,
                                     grapes = COALESCE(grapes, ?),
                                     tasting_notes = COALESCE(tasting_notes, ?),
                                     aroma_tags_json = COALESCE(aroma_tags_json, ?),
@@ -176,9 +202,9 @@ async def run_collection_pipeline(
                                     norm.korean_name,
                                     norm.producer,
                                     norm.wine_type,
-                                    norm.region,
-                                    norm.sub_region,
-                                    norm.country,
+                                    geo.region,
+                                    geo.sub_region,
+                                    geo.country,
                                     norm.grapes,
                                     norm.tasting_notes,
                                     aroma_json,
@@ -334,6 +360,13 @@ async def run_collection_pipeline(
                         total_collected += 1
                     per_store_counts[code] = count
 
+                # Listings that vanished from a fully listed store are sold out / delisted.
+                for code in fully_listed_stores:
+                    conn.execute(
+                        "UPDATE offers SET in_stock = 0 WHERE store_code = ? AND last_seen_at < ? AND in_stock = 1",
+                        (code, now_iso),
+                    )
+
             ordered_candidates = _interleave_by_store(enrich_candidates)[:max_enrich]
             enriched_count = 0
 
@@ -369,134 +402,18 @@ async def run_collection_pipeline(
                         if isinstance(res, Exception):
                             continue
                         wid, edata = res
-                        viv_krw = (
-                            int(round(edata.vivino_price_usd * usd_rate))
-                            if edata.vivino_price_usd
-                            else None
-                        )
-                        quotes_json = (
-                            json.dumps([q.to_dict() for q in edata.quotes], ensure_ascii=False)
-                            if edata.quotes
-                            else None
-                        )
-                        aromas_json = (
-                            json.dumps(edata.aroma_tags, ensure_ascii=False)
-                            if edata.aroma_tags
-                            else None
-                        )
-                        now_e = _now_iso()
-                        conn.execute(
-                            """
-                            UPDATE wines SET
-                                vivino_rating = COALESCE(?, vivino_rating),
-                                vivino_ratings_count = COALESCE(?, vivino_ratings_count),
-                                vivino_url = COALESCE(?, vivino_url),
-                                vivino_price_usd = COALESCE(?, vivino_price_usd),
-                                vivino_price_krw = COALESCE(?, vivino_price_krw),
-                                vivino_market_country = COALESCE(?, vivino_market_country),
-                                vivino_price_basis = COALESCE(?, vivino_price_basis),
-                                fair_price_krw = COALESCE(?, fair_price_krw),
-                                fair_price_source = COALESCE(?, fair_price_source),
-                                fair_price_confidence = COALESCE(?, fair_price_confidence),
-                                benchmark_sources_json = COALESCE(?, benchmark_sources_json),
-                                domestic_street_krw = COALESCE(?, domestic_street_krw),
-                                domestic_price_min_krw = COALESCE(?, domestic_price_min_krw),
-                                domestic_price_max_krw = COALESCE(?, domestic_price_max_krw),
-                                domestic_price_count = COALESCE(?, domestic_price_count),
-                                dotori_wine_id = COALESCE(?, dotori_wine_id),
-                                domestic_price_source = COALESCE(?, domestic_price_source),
-                                domestic_price_url = COALESCE(?, domestic_price_url),
-                                domestic_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE domestic_updated_at END,
-                                rp_score = COALESCE(?, rp_score),
-                                js_score = COALESCE(?, js_score),
-                                ws_critic_score = COALESCE(?, ws_critic_score),
-                                we_score = COALESCE(?, we_score),
-                                region = COALESCE(region, ?),
-                                sub_region = COALESCE(?, sub_region),
-                                country = COALESCE(country, ?),
-                                grapes = COALESCE(?, grapes),
-                                tasting_notes = COALESCE(?, tasting_notes),
-                                aroma_tags_json = COALESCE(?, aroma_tags_json),
-                                food_pairing = COALESCE(?, food_pairing),
-                                style_sweetness = COALESCE(?, style_sweetness),
-                                style_acidity = COALESCE(?, style_acidity),
-                                style_body = COALESCE(?, style_body),
-                                style_tannin = COALESCE(?, style_tannin),
-                                enriched_at = ?,
-                                updated_at = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                edata.vivino_rating,
-                                edata.vivino_ratings_count,
-                                edata.vivino_url,
-                                edata.vivino_price_usd,
-                                viv_krw,
-                                edata.vivino_market_country,
-                                edata.vivino_price_basis,
-                                edata.fair_price_krw,
-                                edata.fair_price_source,
-                                edata.fair_price_confidence,
-                                quotes_json,
-                                edata.domestic_price_avg_krw,
-                                edata.domestic_price_min_krw,
-                                edata.domestic_price_max_krw,
-                                edata.domestic_price_count or None,
-                                edata.dotori_wine_id,
-                                edata.domestic_price_source,
-                                edata.domestic_price_url,
-                                edata.domestic_price_avg_krw,
-                                now_e,
-                                edata.rp_score,
-                                edata.js_score,
-                                edata.ws_critic_score,
-                                edata.we_score,
-                                edata.region,
-                                edata.sub_region,
-                                edata.country,
-                                edata.grapes,
-                                edata.tasting_notes,
-                                aromas_json,
-                                edata.food_pairing,
-                                edata.style_sweetness,
-                                edata.style_acidity,
-                                edata.style_body,
-                                edata.style_tannin,
-                                now_e,
-                                now_e,
-                                wid,
-                            ),
-                        )
-                        if edata.dotori_sightings:
-                            conn.execute(
-                                "DELETE FROM domestic_price_reports WHERE wine_id = ? AND note LIKE '[도토리]%'",
-                                (wid,),
-                            )
-                            for sg in edata.dotori_sightings[:6]:
-                                ch_lbl = f"{sg.mart_name} {sg.branch_name}".strip()
-                                note_lbl = f"[도토리] {'행사' if sg.is_sale else '실구매'}"
-                                conn.execute(
-                                    """
-                                    INSERT INTO domestic_price_reports (wine_id, channel_name, price_krw, vintage, note, purchased_at, created_at)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                                    """,
-                                    (
-                                        wid,
-                                        ch_lbl,
-                                        sg.price_krw,
-                                        int(sg.vintage) if sg.vintage.isdigit() else None,
-                                        note_lbl,
-                                        sg.purchase_date,
-                                        now_e,
-                                    ),
-                                )
+                        apply_enrichment(conn, wid, edata, usd_rate)
                         if edata.vivino_rating or edata.fair_price_krw or edata.domestic_price_avg_krw:
                             enriched_count += 1
 
+            _delete_orphan_wines()
             rescore_all_offers(fx_rates=fx_rates, record_snapshot=True)
 
-            # Detect & dispatch price-drop / instant-drop / restock / target-hit alerts
-            new_alerts = detect_and_record_alerts(previous_state)
+            # Detect & dispatch alerts ONLY for the stores collected in this run
+            succeeded_stores = [
+                code for (code, _), res in zip(collectors, results) if not isinstance(res, Exception)
+            ]
+            new_alerts = detect_and_record_alerts(previous_state, store_codes=succeeded_stores)
             push_status = await dispatch_external_notifications(new_alerts)
 
             finished_at = _now_iso()
@@ -535,6 +452,139 @@ async def run_collection_pipeline(
             raise
 
 
+def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> None:
+    """Persist one wine's free enrichment result (shared by the pipeline and the single-wine API)."""
+    cur_geo_row = conn.execute(
+        "SELECT country, region, sub_region FROM wines WHERE id = ?", (wine_id,)
+    ).fetchone()
+    cur_geo = (
+        geo_from_stored(cur_geo_row["country"], cur_geo_row["region"], cur_geo_row["sub_region"])
+        if cur_geo_row
+        else GeoMatch()
+    )
+    geo = merge_geo(cur_geo, edata.geo or GeoMatch())
+    viv_krw = (
+        int(round(edata.vivino_price_usd * usd_rate))
+        if edata.vivino_price_usd
+        else None
+    )
+    quotes_json = (
+        json.dumps([q.to_dict() for q in edata.quotes], ensure_ascii=False)
+        if edata.quotes
+        else None
+    )
+    aromas_json = (
+        json.dumps(edata.aroma_tags, ensure_ascii=False)
+        if edata.aroma_tags
+        else None
+    )
+    now_e = _now_iso()
+    conn.execute(
+        """
+        UPDATE wines SET
+            vivino_rating = COALESCE(?, vivino_rating),
+            vivino_ratings_count = COALESCE(?, vivino_ratings_count),
+            vivino_url = COALESCE(?, vivino_url),
+            vivino_price_usd = COALESCE(?, vivino_price_usd),
+            vivino_price_krw = COALESCE(?, vivino_price_krw),
+            vivino_market_country = COALESCE(?, vivino_market_country),
+            vivino_price_basis = COALESCE(?, vivino_price_basis),
+            fair_price_krw = COALESCE(?, fair_price_krw),
+            fair_price_source = COALESCE(?, fair_price_source),
+            fair_price_confidence = COALESCE(?, fair_price_confidence),
+            benchmark_sources_json = COALESCE(?, benchmark_sources_json),
+            dotori_price_avg_krw = COALESCE(?, dotori_price_avg_krw),
+            domestic_price_min_krw = COALESCE(?, domestic_price_min_krw),
+            domestic_price_max_krw = COALESCE(?, domestic_price_max_krw),
+            domestic_price_count = COALESCE(?, domestic_price_count),
+            dotori_wine_id = COALESCE(?, dotori_wine_id),
+            domestic_price_url = COALESCE(?, domestic_price_url),
+            domestic_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE domestic_updated_at END,
+            rp_score = COALESCE(?, rp_score),
+            js_score = COALESCE(?, js_score),
+            ws_critic_score = COALESCE(?, ws_critic_score),
+            we_score = COALESCE(?, we_score),
+            region = ?,
+            sub_region = ?,
+            country = ?,
+            grapes = COALESCE(?, grapes),
+            tasting_notes = COALESCE(?, tasting_notes),
+            aroma_tags_json = COALESCE(?, aroma_tags_json),
+            food_pairing = COALESCE(?, food_pairing),
+            style_sweetness = COALESCE(?, style_sweetness),
+            style_acidity = COALESCE(?, style_acidity),
+            style_body = COALESCE(?, style_body),
+            style_tannin = COALESCE(?, style_tannin),
+            enriched_at = ?,
+            updated_at = ?
+        WHERE id = ?
+        """,
+        (
+            edata.vivino_rating,
+            edata.vivino_ratings_count,
+            edata.vivino_url,
+            edata.vivino_price_usd,
+            viv_krw,
+            edata.vivino_market_country,
+            edata.vivino_price_basis,
+            edata.fair_price_krw,
+            edata.fair_price_source,
+            edata.fair_price_confidence,
+            quotes_json,
+            edata.domestic_price_avg_krw,
+            edata.domestic_price_min_krw,
+            edata.domestic_price_max_krw,
+            edata.domestic_price_count or None,
+            edata.dotori_wine_id,
+            edata.domestic_price_url,
+            edata.domestic_price_avg_krw,
+            now_e,
+            edata.rp_score,
+            edata.js_score,
+            edata.ws_critic_score,
+            edata.we_score,
+            geo.region,
+            geo.sub_region,
+            geo.country,
+            edata.grapes,
+            edata.tasting_notes,
+            aromas_json,
+            edata.food_pairing,
+            edata.style_sweetness,
+            edata.style_acidity,
+            edata.style_body,
+            edata.style_tannin,
+            now_e,
+            now_e,
+            wine_id,
+        ),
+    )
+    if edata.dotori_sightings:
+        conn.execute(
+            "DELETE FROM domestic_price_reports WHERE wine_id = ? AND note LIKE '[도토리]%'",
+            (wine_id,),
+        )
+        for sg in edata.dotori_sightings[:6]:
+            ch_lbl = f"{sg.mart_name} {sg.branch_name}".strip()
+            note_lbl = f"[도토리] {'행사' if sg.is_sale else '실구매'}"
+            conn.execute(
+                """
+                INSERT INTO domestic_price_reports (wine_id, channel_name, price_krw, vintage, note, purchased_at, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    wine_id,
+                    ch_lbl,
+                    sg.price_krw,
+                    int(sg.vintage) if sg.vintage.isdigit() else None,
+                    note_lbl,
+                    sg.purchase_date,
+                    now_e,
+                ),
+            )
+    recompute_domestic_reference(conn, wine_id)
+
+
 def _interleave_by_store(
     candidates: list[tuple[int, str, str, str, int | None, str | None, str | None]]
 ) -> list[tuple[int, str, str, str, int | None, str | None, str | None]]:
@@ -549,28 +599,75 @@ def _interleave_by_store(
     return out
 
 
+GEO_SCHEMA_VERSION = "2"
+
+
+def _delete_orphan_wines() -> int:
+    """Remove wine rows no offer points to any more (e.g. after a wine key change)."""
+    with get_conn() as conn:
+        cur = conn.execute(
+            "DELETE FROM wines WHERE id NOT IN (SELECT DISTINCT wine_id FROM offers)"
+        )
+        return cur.rowcount or 0
+
+
+def ensure_geo_backfill() -> int:
+    """Re-map every stored wine onto the canonical geography taxonomy once per schema version."""
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM app_meta WHERE key = 'geo_schema_version'").fetchone()
+    if row and row["value"] == GEO_SCHEMA_VERSION:
+        return 0
+    updated = backfill_wine_metadata_and_vintages()
+    with get_conn() as conn:
+        # Older versions stored the Dotori average directly in domestic_street_krw
+        conn.execute(
+            """
+            UPDATE wines SET dotori_price_avg_krw = domestic_street_krw
+            WHERE dotori_price_avg_krw IS NULL AND dotori_wine_id IS NOT NULL AND domestic_street_krw IS NOT NULL
+            """
+        )
+        # Wine21 importer prices (domestic_price_krw) are no longer used for comparison
+        for (wid,) in conn.execute("SELECT id FROM wines").fetchall():
+            recompute_domestic_reference(conn, wid)
+        conn.execute(
+            """
+            INSERT INTO app_meta (key, value) VALUES ('geo_schema_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (GEO_SCHEMA_VERSION,),
+        )
+    return updated
+
+
 def backfill_wine_metadata_and_vintages() -> int:
-    """Populate sub_region, grapes, aromas, style profile, and vintage chart score for existing DB wines."""
+    """Re-derive canonical country/region/sub-region, grapes, style and vintage chart for stored wines.
+
+    Store titles are the primary source; previously stored values (which may be raw
+    Dotori/Wine21/Vivino strings from older versions) are mapped onto the taxonomy and
+    only used to refine a consistent, deeper level.
+    """
     now_iso = _now_iso()
     updated = 0
     with get_conn() as conn:
         wines = conn.execute(
             """
-            SELECT id, canonical_name, english_name, korean_name, producer,
-                   vintage, is_nv, wine_type, region, sub_region, country,
-                   grapes, tasting_notes, aroma_tags_json,
-                   style_sweetness, style_acidity, style_body, style_tannin,
-                   vintage_score
-            FROM wines
+            SELECT w.id, w.canonical_name, w.english_name, w.korean_name, w.producer,
+                   w.vintage, w.is_nv, w.wine_type, w.region, w.sub_region, w.country,
+                   w.grapes, w.aroma_tags_json,
+                   (SELECT o.raw_title FROM offers o WHERE o.wine_id = w.id ORDER BY o.last_seen_at DESC LIMIT 1) AS raw_title
+            FROM wines w
             """
         ).fetchall()
 
         for w in wines:
-            title_src = f"{w['canonical_name'] or ''} {w['english_name'] or ''}".strip()
-            norm = normalize_wine(title_src, vendor=w["producer"])
-            region = w["region"] or norm.region
-            sub_region = w["sub_region"] or norm.sub_region
-            country = w["country"] or norm.country
+            title_src = " ".join(
+                p for p in (w["raw_title"], w["canonical_name"], w["english_name"], w["producer"]) if p
+            )
+            norm = normalize_wine(title_src or "", vendor=w["producer"])
+            geo = merge_geo(
+                GeoMatch(norm.country, norm.region, norm.sub_region),
+                geo_from_stored(w["country"], w["region"], w["sub_region"]),
+            )
             wine_type = w["wine_type"] if w["wine_type"] != "Unknown" else norm.wine_type
             grapes = w["grapes"] or norm.grapes
             aroma_json = w["aroma_tags_json"] or (
@@ -580,9 +677,9 @@ def backfill_wine_metadata_and_vintages() -> int:
             v_assess = evaluate_vintage(
                 vintage=w["vintage"],
                 is_nv=bool(w["is_nv"]),
-                country=country,
-                region=region,
-                sub_region=sub_region,
+                country=geo.country,
+                region=geo.region,
+                sub_region=geo.sub_region,
                 wine_type=wine_type,
             )
 
@@ -608,9 +705,9 @@ def backfill_wine_metadata_and_vintages() -> int:
                 """,
                 (
                     wine_type,
-                    region,
-                    sub_region,
-                    country,
+                    geo.region,
+                    geo.sub_region,
+                    geo.country,
                     grapes,
                     aroma_json,
                     norm.style_sweetness,
@@ -689,32 +786,35 @@ def rescore_all_offers(
             benchmark_source: str | None = None
             peer_prices = prices_by_wine.get(r["wine_id"], [])
 
+            # Overseas ex-tax benchmark priority: manual Wine-Searcher → multi-source fair
+            # price → market-adjusted Vivino. Prices from the tracked KR stores themselves are
+            # NOT used as a benchmark (that would score the stores against themselves).
             if r["ws_price_krw"] and int(r["ws_price_krw"]) > 0:
                 benchmark_krw = int(r["ws_price_krw"])
                 benchmark_source = r["ws_source"] or "manual_ws"
             elif r["ws_price_usd"] and float(r["ws_price_usd"]) > 0:
                 benchmark_krw = int(round(float(r["ws_price_usd"]) * usd_rate))
                 benchmark_source = r["ws_source"] or "manual_ws"
-            elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
-                benchmark_krw = int(round(float(r["vivino_price_usd"]) * usd_rate))
-                benchmark_source = "vivino_global"
             elif r["fair_price_krw"] and int(r["fair_price_krw"]) > 0:
                 benchmark_krw = int(r["fair_price_krw"])
-                benchmark_source = r["fair_price_source"] or "vivino_global"
-            elif len(peer_prices) >= 2:
-                med_landed = peer_prices[len(peer_prices) // 2]
-                benchmark_krw = int(round(med_landed / 1.45))
-                benchmark_source = "kr_stores_consensus"
+                benchmark_source = r["fair_price_source"] or "vivino_adjusted"
+            elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
+                adj_usd = adjust_vivino_price_usd(
+                    float(r["vivino_price_usd"]), r["vivino_market_country"], r["country"]
+                )
+                if adj_usd:
+                    benchmark_krw = int(round(adj_usd * usd_rate))
+                    benchmark_source = "vivino_adjusted"
 
             vol = int(r["volume_ml"] or 750)
-            if benchmark_krw and vol != 750 and benchmark_source != "kr_stores_consensus":
+            if benchmark_krw and vol != 750:
                 benchmark_krw = int(round(benchmark_krw * (vol / 750.0)))
 
-            # Prefer domestic street price (user-reported or estimated shop price), else domestic MSRP
+            # Domestic comparison price: hand-entered reports or Dotori average (never Wine21 MSRP)
             domestic_ref_krw = (
                 int(r["domestic_street_krw"])
                 if r["domestic_street_krw"] and int(r["domestic_street_krw"]) > 0
-                else (int(r["domestic_price_krw"]) if r["domestic_price_krw"] else None)
+                else None
             )
 
             # Ensure vintage assessment is populated even if wine was inserted earlier

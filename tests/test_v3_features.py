@@ -43,7 +43,8 @@ def test_vintage_chart_scores_legend_vs_weak():
 def test_normalizer_sub_region_grapes_and_no_key_collision():
     n1 = normalize_wine("도멘 아르망 루소 쥬브레 샹베르탱 1er Cru 2019")
     n2 = normalize_wine("도멘 아르망 루소 쥬브레 샹베르탱 그랑크뤼 샹베르탱 2019")
-    assert n1.sub_region and "쥬브레 샹베르탱" in n1.sub_region
+    assert n1.country == "France" and n1.region == "Burgundy"
+    assert n1.sub_region == "Gevrey-Chambertin"
     assert n1.grapes and "피노 누아" in n1.grapes
     assert n1.style_acidity is not None and n1.style_tannin is not None
     assert make_wine_key("Domaine X Meursault 1er Cru Perrieres Blanc", 2019) != make_wine_key(

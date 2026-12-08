@@ -10,7 +10,11 @@ import uvicorn
 
 from app.config import HOST, PORT
 from app.database import init_db
-from app.services.pipeline import rescore_all_offers, run_collection_pipeline
+from app.services.pipeline import (
+    backfill_wine_metadata_and_vintages,
+    rescore_all_offers,
+    run_collection_pipeline,
+)
 
 
 def main() -> None:
@@ -23,6 +27,7 @@ def main() -> None:
     p_collect.add_argument("--enrich-limit", type=int, default=120, help="Max wines to enrich via Vivino")
 
     sub.add_parser("rescore", help="Recalculate landed prices and Buy Scores")
+    sub.add_parser("backfill", help="Re-map stored wines onto the country/region/sub-region taxonomy")
 
     p_serve = sub.add_parser("serve", help="Run FastAPI web server")
     p_serve.add_argument("--host", default=HOST)
@@ -45,6 +50,10 @@ def main() -> None:
     elif args.command == "rescore":
         cnt = rescore_all_offers(record_snapshot=False)
         print(f"Rescored {cnt} offers.")
+    elif args.command == "backfill":
+        cnt = backfill_wine_metadata_and_vintages()
+        rescore_all_offers(record_snapshot=False)
+        print(f"Re-mapped {cnt} wines.")
     elif args.command == "serve":
         uvicorn.run("app.main:app", host=args.host, port=args.port, reload=args.reload)
 
