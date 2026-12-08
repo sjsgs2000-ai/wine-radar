@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+import hmac
+import ipaddress
 import json
 import logging
 from typing import Any
@@ -12,15 +14,17 @@ from urllib.parse import quote_plus
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 import httpx
 
 from app.config import (
+    ADMIN_TOKEN,
     AUTO_SCHEDULE_ENABLED,
     BASE_DIR,
+    CORS_ORIGINS,
     DAILY_COLLECT_HOUR,
     DAILY_COLLECT_MINUTE,
     STORES,
@@ -39,12 +43,20 @@ from app.services.alerts import (
     INSTANT_BUY_STORES,
     dispatch_external_notifications,
     get_alert_settings,
+    masked_alert_settings,
     save_alert_settings,
 )
-from app.services.domestic_prices import build_domestic_reference_links
+from app.services.domestic_prices import build_domestic_reference_links, recompute_domestic_reference
 from app.services.enrichment import enrich_wine_record
 from app.services.fx import get_cached_fx_rates, get_fx_metadata, refresh_fx_rates
-from app.services.pipeline import KST, rescore_all_offers, run_collection_pipeline
+from app.services.geography import country_order, geo_labels
+from app.services.pipeline import (
+    KST,
+    apply_enrichment,
+    ensure_geo_backfill,
+    rescore_all_offers,
+    run_collection_pipeline,
+)
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
 
@@ -78,9 +90,11 @@ WINE_SELECT_COLS = """
 async def _scheduled_daily_job() -> None:
     logger.info("Starting scheduled daily WineRadar collection job...")
     try:
-        res = await run_collection_pipeline(trigger_type="daily_cron")
+        # Wait behind a running quick scan instead of silently skipping today's full run
+        res = await run_collection_pipeline(trigger_type="daily_cron", wait_if_running=True)
         logger.info(
-            "Scheduled daily collection finished: %s items, %s alerts",
+            "Scheduled daily collection %s: %s items, %s alerts",
+            res.get("status"),
             res.get("items_collected"),
             res.get("alerts_created"),
         )
@@ -103,7 +117,10 @@ async def _scheduled_instant_watch_job() -> None:
             enrich_limit=15,
             trigger_type="instant_watch",
         )
-        logger.info("Instant watch finished: %s alerts", res.get("alerts_created"))
+        if res.get("status") == "already_running":
+            logger.info("Instant watch skipped: another collection is running")
+        else:
+            logger.info("Instant watch finished: %s alerts", res.get("alerts_created"))
     except Exception as exc:
         logger.debug("Instant watch skipped/failed: %s", exc)
 
@@ -111,6 +128,10 @@ async def _scheduled_instant_watch_job() -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
+    try:
+        ensure_geo_backfill()
+    except Exception as exc:  # never block startup on a data migration
+        logger.warning("Geography backfill failed: %s", exc)
     if AUTO_SCHEDULE_ENABLED:
         scheduler.add_job(
             _scheduled_daily_job,
@@ -123,6 +144,8 @@ async def lifespan(_app: FastAPI):
             IntervalTrigger(minutes=30, timezone=KST),
             id="instant_drop_watch",
             replace_existing=True,
+            max_instances=1,
+            coalesce=True,
         )
         scheduler.start()
         logger.info(
@@ -139,18 +162,76 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="WineRadar v3.0 — 와인 직구 구매 추천 & 국내가 비교 플랫폼",
-    description="10개 와인 직구대행 사이트 실구매가 + 국내 구입가(와인21·도토리·제보가) + 순수 비비노 해외평균가 + 산지별 빈티지 차트 + 실시간 가격변동·공구 알림",
+    description="10개 와인 직구대행 사이트 실구매가 + 국내 실구매가(직접입력·도토리, 비교용) + 비비노 마켓 보정 해외가 + 산지별 빈티지 차트 + 실시간 가격변동·공구 알림",
     version="3.0.0",
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=CORS_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+        allow_headers=["Content-Type", "X-Admin-Token", "Authorization"],
+    )
+
+# Read-only or harmless endpoints that never need the admin token
+_PUBLIC_WRITE_PATHS = {"/api/tax/calculate"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_PROTECTED_READ_PATHS = {"/api/alerts/settings"}
+
+
+def _is_private_client(host: str | None) -> bool:
+    if not host:
+        return False
+    if host in ("localhost", "testclient"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private
+
+
+def _request_token(request: Request) -> str:
+    tok = request.headers.get("x-admin-token") or ""
+    auth = request.headers.get("authorization") or ""
+    if not tok and auth.lower().startswith("bearer "):
+        tok = auth[7:]
+    return tok.strip()
+
+
+@app.middleware("http")
+async def admin_guard(request: Request, call_next):
+    """Protect state-changing API calls and secret settings.
+
+    - ADMIN_TOKEN set: every write (and the alert-settings read) needs the token
+      in ``X-Admin-Token`` or ``Authorization: Bearer``.
+    - ADMIN_TOKEN unset: writes are accepted only from loopback / private-network clients,
+      so a server published to the internet cannot be reconfigured by strangers.
+    """
+    path = request.url.path
+    needs_guard = path.startswith("/api/") and (
+        (request.method not in _SAFE_METHODS and path not in _PUBLIC_WRITE_PATHS)
+        or path in _PROTECTED_READ_PATHS
+    )
+    if needs_guard:
+        if ADMIN_TOKEN:
+            if not hmac.compare_digest(_request_token(request), ADMIN_TOKEN):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "관리자 토큰이 필요합니다 (X-Admin-Token).", "auth_required": True},
+                )
+        elif not _is_private_client(request.client.host if request.client else None):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "detail": "외부 네트워크에서의 변경 요청은 차단됩니다. 서버에 ADMIN_TOKEN을 설정하세요.",
+                    "auth_required": True,
+                },
+            )
+    return await call_next(request)
 
 
 def _winesearcher_search_url(english_name: str, vintage: int | None, country: str | None = None) -> str:
@@ -174,6 +255,8 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
         d.get("vintage"),
         d.get("country"),
     )
+    d.update(geo_labels(d.get("country"), d.get("region"), d.get("sub_region")))
+    d["has_domestic_price"] = bool(d.get("domestic_street_krw"))
     if not d.get("vivino_url"):
         q = quote_plus(d.get("english_name") or d.get("canonical_name") or "")
         d["vivino_search_url"] = f"https://www.vivino.com/search/wines?q={q}"
@@ -230,7 +313,7 @@ def health() -> dict[str, Any]:
         "stores_configured": len(STORES),
         "scheduler_active": scheduler.running,
         "next_daily_run_kst": next_run,
-        "pricing_engine": "순수 비비노 해외평균가 + 국내 구입가(와인21·제보) + 빈티지 차트(15점)",
+        "pricing_engine": "비비노 마켓 보정 해외가 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트(15점)",
     }
 
 
@@ -246,7 +329,7 @@ def get_summary() -> dict[str, Any]:
                 SUM(CASE WHEN o.in_stock = 1 AND o.buy_grade = 'S' THEN 1 ELSE 0 END) AS s_grade_count,
                 SUM(CASE WHEN o.in_stock = 1 AND o.buy_grade IN ('S', 'A') THEN 1 ELSE 0 END) AS recommended_count,
                 SUM(CASE WHEN o.benchmark_krw IS NOT NULL THEN 1 ELSE 0 END) AS benchmarked_count,
-                SUM(CASE WHEN w.domestic_price_krw IS NOT NULL OR w.domestic_street_krw IS NOT NULL THEN 1 ELSE 0 END) AS domestic_matched_count,
+                SUM(CASE WHEN o.in_stock = 1 AND w.domestic_street_krw IS NOT NULL THEN 1 ELSE 0 END) AS domestic_matched_count,
                 SUM(CASE WHEN w.vintage_score >= 94 THEN 1 ELSE 0 END) AS great_vintage_count,
                 AVG(CASE WHEN o.in_stock = 1 AND o.ws_ratio IS NOT NULL THEN o.ws_ratio END) AS avg_ws_ratio
             FROM offers o
@@ -324,43 +407,59 @@ def get_summary() -> dict[str, Any]:
         "last_run": dict(last_run) if last_run else None,
         "next_daily_run_kst": next_run,
         "daily_schedule_kst": f"{DAILY_COLLECT_HOUR:02d}:{DAILY_COLLECT_MINUTE:02d} KST",
-        "pricing_engine": "순수 비비노 해외평균가 + 국내 구입가(와인21·제보) + 빈티지 차트",
+        "pricing_engine": "비비노 마켓 보정 해외가 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트",
     }
 
 
 @app.get("/api/regions")
-def list_regions() -> dict[str, Any]:
-    """Return distinct countries, regions, and fine-grained sub-regions with in-stock counts."""
+def list_regions(in_stock_only: bool = Query(default=True)) -> dict[str, Any]:
+    """Return the canonical country → region → sub-region tree with offer counts."""
+    stock_sql = "AND o.in_stock = 1" if in_stock_only else ""
     with get_conn() as conn:
-        regions = conn.execute(
-            """
-            SELECT w.country, w.region, COUNT(*) AS cnt
+        rows = conn.execute(
+            f"""
+            SELECT w.country, w.region, w.sub_region, COUNT(*) AS cnt
             FROM offers o JOIN wines w ON w.id = o.wine_id
-            WHERE o.in_stock = 1 AND w.region IS NOT NULL
-            GROUP BY w.country, w.region
-            ORDER BY cnt DESC
+            WHERE o.landed_krw >= 10000 {stock_sql}
+            GROUP BY w.country, w.region, w.sub_region
             """
         ).fetchall()
-        sub_regions = conn.execute(
-            """
-            SELECT w.region, w.sub_region, COUNT(*) AS cnt
-            FROM offers o JOIN wines w ON w.id = o.wine_id
-            WHERE o.in_stock = 1 AND w.sub_region IS NOT NULL
-            GROUP BY w.region, w.sub_region
-            ORDER BY cnt DESC
-            LIMIT 60
-            """
-        ).fetchall()
-    return {
-        "regions": [dict(r) for r in regions],
-        "sub_regions": [dict(r) for r in sub_regions],
-    }
+
+    order = country_order()
+    tree: dict[str, dict[str, Any]] = {}
+    unknown = 0
+    for r in rows:
+        c, rg, sr, cnt = r["country"], r["region"], r["sub_region"], int(r["cnt"])
+        if not c:
+            unknown += cnt
+            continue
+        labels = geo_labels(c, rg, sr)
+        cn = tree.setdefault(c, {"country": c, "label": labels["country_label"], "cnt": 0, "_regions": {}})
+        cn["cnt"] += cnt
+        if not rg:
+            continue
+        rn = cn["_regions"].setdefault(rg, {"region": rg, "label": labels["region_label"], "cnt": 0, "_subs": {}})
+        rn["cnt"] += cnt
+        if sr:
+            sn = rn["_subs"].setdefault(sr, {"sub_region": sr, "label": labels["sub_region_label"], "cnt": 0})
+            sn["cnt"] += cnt
+
+    countries = []
+    for cn in sorted(tree.values(), key=lambda x: (-x["cnt"], order.get(x["country"], 999))):
+        regions = []
+        for rn in sorted(cn.pop("_regions").values(), key=lambda x: -x["cnt"]):
+            rn["sub_regions"] = sorted(rn.pop("_subs").values(), key=lambda x: -x["cnt"])
+            regions.append(rn)
+        cn["regions"] = regions
+        countries.append(cn)
+    return {"countries": countries, "unknown_count": unknown}
 
 
 @app.get("/api/recommendations")
 def list_recommendations(
     store: str | None = Query(default=None),
     origin: str | None = Query(default=None),
+    country: str | None = Query(default=None),
     wine_type: str | None = Query(default=None),
     region: str | None = Query(default=None),
     sub_region: str | None = Query(default=None),
@@ -394,12 +493,18 @@ def list_recommendations(
     if wine_type:
         where.append("w.wine_type = ?")
         params.append(wine_type)
+    if country:
+        if country == "__unknown__":
+            where.append("w.country IS NULL")
+        else:
+            where.append("w.country = ?")
+            params.append(country)
     if region:
         where.append("w.region = ?")
         params.append(region)
     if sub_region:
-        where.append("w.sub_region LIKE ?")
-        params.append(f"%{sub_region}%")
+        where.append("w.sub_region = ?")
+        params.append(sub_region)
     if grade:
         where.append("o.buy_grade = ?")
         params.append(grade.upper())
@@ -422,7 +527,7 @@ def list_recommendations(
     if benchmarked_only:
         where.append("o.benchmark_krw IS NOT NULL")
     if has_domestic_only:
-        where.append("(w.domestic_price_krw IS NOT NULL OR w.domestic_street_krw IS NOT NULL)")
+        where.append("w.domestic_street_krw IS NOT NULL")
     if wishlist_only:
         where.append("wl.offer_id IS NOT NULL")
     if q and q.strip():
@@ -577,33 +682,10 @@ def report_domestic_price(wine_id: int, body: DomesticPriceReportRequest) -> dic
             ),
         )
 
-        # Compute latest median/min reported domestic street price
-        prices = [
-            int(r["price_krw"])
-            for r in conn.execute(
-                "SELECT price_krw FROM domestic_price_reports WHERE wine_id = ? ORDER BY created_at DESC LIMIT 10",
-                (wine_id,),
-            ).fetchall()
-        ]
-        prices.sort()
-        median_street = prices[len(prices) // 2]
-
+        median_street = recompute_domestic_reference(conn, wine_id)
         conn.execute(
-            """
-            UPDATE wines SET
-                domestic_street_krw = ?,
-                domestic_price_source = ?,
-                domestic_updated_at = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                median_street,
-                f"국내 실구매 제보 ({body.channel_name.strip()})",
-                now_iso,
-                now_iso,
-                wine_id,
-            ),
+            "UPDATE wines SET domestic_updated_at = ?, updated_at = ? WHERE id = ?",
+            (now_iso, now_iso, wine_id),
         )
 
     rescore_all_offers(record_snapshot=False)
@@ -651,8 +733,6 @@ def update_wine_benchmark(wine_id: int, body: BenchmarkUpdateRequest) -> dict[st
                 ws_price_usd = COALESCE(?, ws_price_usd),
                 ws_price_krw = COALESCE(?, ws_price_krw),
                 ws_source = CASE WHEN ? IS NOT NULL OR ? IS NOT NULL THEN 'manual_ws' ELSE ws_source END,
-                domestic_street_krw = COALESCE(?, domestic_street_krw),
-                domestic_price_source = CASE WHEN ? IS NOT NULL THEN '국내 구입가 직접입력' ELSE domestic_price_source END,
                 vivino_rating = COALESCE(?, vivino_rating),
                 vivino_ratings_count = COALESCE(?, vivino_ratings_count),
                 rp_score = COALESCE(?, rp_score),
@@ -666,8 +746,6 @@ def update_wine_benchmark(wine_id: int, body: BenchmarkUpdateRequest) -> dict[st
                 ws_krw,
                 ws_usd,
                 ws_krw,
-                body.domestic_price_krw,
-                body.domestic_price_krw,
                 body.vivino_rating,
                 body.vivino_ratings_count,
                 body.rp_score,
@@ -677,6 +755,15 @@ def update_wine_benchmark(wine_id: int, body: BenchmarkUpdateRequest) -> dict[st
                 wine_id,
             ),
         )
+        if body.domestic_price_krw:
+            conn.execute(
+                """
+                INSERT INTO domestic_price_reports (wine_id, channel_name, price_krw, note, purchased_at, created_at)
+                VALUES (?, '직접입력', ?, NULL, ?, ?)
+                """,
+                (wine_id, int(body.domestic_price_krw), now_iso[:10], now_iso),
+            )
+            recompute_domestic_reference(conn, wine_id)
 
     rescore_all_offers(fx_rates=rates, record_snapshot=False)
     return {"status": "updated", "wine_id": wine_id}
@@ -684,7 +771,7 @@ def update_wine_benchmark(wine_id: int, body: BenchmarkUpdateRequest) -> dict[st
 
 @app.post("/api/wines/{wine_id}/enrich")
 async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
-    """Run live 100% free Vivino + Wine21 domestic price & tasting enrichment for a single wine."""
+    """Run live free Vivino + Dotori price and Wine21 tasting-note (no prices) enrichment for one wine."""
     rates = get_cached_fx_rates()
     usd_rate = float(rates.get("USD", 1380.0))
 
@@ -715,121 +802,8 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
             korean_name=row["korean_name"],
         )
 
-    now_iso = datetime.now(timezone.utc).isoformat()
-    viv_krw = int(round(edata.vivino_price_usd * usd_rate)) if edata.vivino_price_usd else None
-    quotes_json = (
-        json.dumps([q.to_dict() for q in edata.quotes], ensure_ascii=False)
-        if edata.quotes
-        else None
-    )
-    aromas_json = (
-        json.dumps(edata.aroma_tags, ensure_ascii=False)
-        if edata.aroma_tags
-        else None
-    )
-
     with get_conn() as conn:
-        conn.execute(
-            """
-            UPDATE wines SET
-                vivino_rating = COALESCE(?, vivino_rating),
-                vivino_ratings_count = COALESCE(?, vivino_ratings_count),
-                vivino_url = COALESCE(?, vivino_url),
-                vivino_price_usd = COALESCE(?, vivino_price_usd),
-                vivino_price_krw = COALESCE(?, vivino_price_krw),
-                vivino_market_country = COALESCE(?, vivino_market_country),
-                vivino_price_basis = COALESCE(?, vivino_price_basis),
-                fair_price_krw = COALESCE(?, fair_price_krw),
-                fair_price_source = COALESCE(?, fair_price_source),
-                fair_price_confidence = COALESCE(?, fair_price_confidence),
-                benchmark_sources_json = COALESCE(?, benchmark_sources_json),
-                domestic_street_krw = COALESCE(?, domestic_street_krw),
-                domestic_price_min_krw = COALESCE(?, domestic_price_min_krw),
-                domestic_price_max_krw = COALESCE(?, domestic_price_max_krw),
-                domestic_price_count = COALESCE(?, domestic_price_count),
-                dotori_wine_id = COALESCE(?, dotori_wine_id),
-                domestic_price_source = COALESCE(?, domestic_price_source),
-                domestic_price_url = COALESCE(?, domestic_price_url),
-                domestic_updated_at = CASE WHEN ? IS NOT NULL THEN ? ELSE domestic_updated_at END,
-                sub_region = COALESCE(?, sub_region),
-                grapes = COALESCE(?, grapes),
-                tasting_notes = COALESCE(?, tasting_notes),
-                aroma_tags_json = COALESCE(?, aroma_tags_json),
-                food_pairing = COALESCE(?, food_pairing),
-                style_sweetness = COALESCE(?, style_sweetness),
-                style_acidity = COALESCE(?, style_acidity),
-                style_body = COALESCE(?, style_body),
-                style_tannin = COALESCE(?, style_tannin),
-                rp_score = COALESCE(?, rp_score),
-                js_score = COALESCE(?, js_score),
-                ws_critic_score = COALESCE(?, ws_critic_score),
-                we_score = COALESCE(?, we_score),
-                enriched_at = ?,
-                updated_at = ?
-            WHERE id = ?
-            """,
-            (
-                edata.vivino_rating,
-                edata.vivino_ratings_count,
-                edata.vivino_url,
-                edata.vivino_price_usd,
-                viv_krw,
-                edata.vivino_market_country,
-                edata.vivino_price_basis,
-                edata.fair_price_krw,
-                edata.fair_price_source,
-                edata.fair_price_confidence,
-                quotes_json,
-                edata.domestic_price_avg_krw,
-                edata.domestic_price_min_krw,
-                edata.domestic_price_max_krw,
-                edata.domestic_price_count or None,
-                edata.dotori_wine_id,
-                edata.domestic_price_source,
-                edata.domestic_price_url,
-                edata.domestic_price_avg_krw,
-                now_iso,
-                edata.sub_region,
-                edata.grapes,
-                edata.tasting_notes,
-                aromas_json,
-                edata.food_pairing,
-                edata.style_sweetness,
-                edata.style_acidity,
-                edata.style_body,
-                edata.style_tannin,
-                edata.rp_score,
-                edata.js_score,
-                edata.ws_critic_score,
-                edata.we_score,
-                now_iso,
-                now_iso,
-                wine_id,
-            ),
-        )
-        if edata.dotori_sightings:
-            conn.execute(
-                "DELETE FROM domestic_price_reports WHERE wine_id = ? AND note LIKE '[도토리]%'",
-                (wine_id,),
-            )
-            for sg in edata.dotori_sightings[:6]:
-                ch_lbl = f"{sg.mart_name} {sg.branch_name}".strip()
-                note_lbl = f"[도토리] {'행사' if sg.is_sale else '실구매'}"
-                conn.execute(
-                    """
-                    INSERT INTO domestic_price_reports (wine_id, channel_name, price_krw, vintage, note, purchased_at, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        wine_id,
-                        ch_lbl,
-                        sg.price_krw,
-                        int(sg.vintage) if sg.vintage.isdigit() else None,
-                        note_lbl,
-                        sg.purchase_date,
-                        now_iso,
-                    ),
-                )
+        apply_enrichment(conn, wine_id, edata, usd_rate)
 
     rescore_all_offers(fx_rates=rates, record_snapshot=False)
     return {
@@ -843,6 +817,8 @@ async def enrich_single_wine(wine_id: int) -> dict[str, Any]:
         "domestic_price_min_krw": edata.domestic_price_min_krw,
         "domestic_price_count": edata.domestic_price_count,
         "grapes": edata.grapes,
+        "country": edata.country,
+        "region": edata.region,
         "sub_region": edata.sub_region,
     }
 
@@ -903,12 +879,8 @@ def mark_all_alerts_read() -> dict[str, Any]:
 
 @app.get("/api/alerts/settings")
 def read_alert_settings() -> dict[str, Any]:
-    s = get_alert_settings()
-    # Mask sensitive token partially in API output while keeping boolean configured flag
-    out = dict(s)
-    out["telegram_configured"] = bool(s.get("telegram_bot_token") and s.get("telegram_chat_id"))
-    out["discord_configured"] = bool(s.get("discord_webhook_url"))
-    return out
+    # Secrets are masked (last 4 chars only); the UI echoes the mask back to mean "unchanged"
+    return masked_alert_settings()
 
 
 @app.put("/api/alerts/settings")

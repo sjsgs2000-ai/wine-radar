@@ -22,6 +22,11 @@ MAX_ITEMS_PER_STORE = int(os.getenv("MAX_ITEMS_PER_STORE", "1000"))
 MAX_ENRICH_PER_RUN = int(os.getenv("MAX_ENRICH_PER_RUN", "120"))
 DEFAULT_CARD_FEE_RATE = float(os.getenv("DEFAULT_CARD_FEE_RATE", "0.01"))
 
+# Security: token required for state-changing API calls (unset = private network only)
+ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
+# Comma-separated list of extra origins allowed to call the API from a browser (default: none)
+CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "").split(",") if o.strip()]
+
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"

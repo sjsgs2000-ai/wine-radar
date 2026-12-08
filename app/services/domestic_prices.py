@@ -93,8 +93,10 @@ class DomesticWineInfo:
 
 
 def _strip_accents(text: str) -> str:
+    """Remove Latin accents but keep Hangul syllables intact (NFKD splits them into jamo)."""
     nfkd = unicodedata.normalize("NFKD", text or "")
-    return "".join(c for c in nfkd if not unicodedata.combining(c))
+    stripped = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return unicodedata.normalize("NFC", stripped)
 
 
 def _norm_tokens(text: str) -> set[str]:
@@ -469,6 +471,52 @@ async def fetch_wine21_tasting_only(
         return None
 
 
+MANUAL_REPORT_LIMIT = 10
+
+
+def recompute_domestic_reference(conn: Any, wine_id: int) -> int | None:
+    """Pick the domestic (Korean) comparison price for a wine and store it in ``domestic_street_krw``.
+
+    The domestic price is ONLY a comparison reference; it never decides whether a wine is
+    listed. Priority:
+    1. Median of the latest prices people entered by hand (마트·보틀샵·어쏨가이드 등)
+    2. Dotori Wine consumer purchase average
+    Wine21 importer prices are never used.
+    """
+    rows = conn.execute(
+        """
+        SELECT channel_name, price_krw FROM domestic_price_reports
+        WHERE wine_id = ? AND (note IS NULL OR note NOT LIKE '[도토리]%')
+        ORDER BY created_at DESC LIMIT ?
+        """,
+        (wine_id, MANUAL_REPORT_LIMIT),
+    ).fetchall()
+    w = conn.execute(
+        "SELECT dotori_price_avg_krw, domestic_price_count FROM wines WHERE id = ?", (wine_id,)
+    ).fetchone()
+    ref: int | None = None
+    source: str | None = None
+    if rows:
+        prices = sorted(int(r["price_krw"]) for r in rows)
+        mid = len(prices) // 2
+        ref = prices[mid] if len(prices) % 2 else int(round((prices[mid - 1] + prices[mid]) / 2))
+        channels = []
+        for r in rows:
+            ch = str(r["channel_name"]).strip()
+            if ch and ch not in channels:
+                channels.append(ch)
+        source = f"국내 실구매 입력 {len(prices)}건 ({', '.join(channels[:3])})"
+    elif w and w["dotori_price_avg_krw"]:
+        ref = int(w["dotori_price_avg_krw"])
+        cnt = int(w["domestic_price_count"] or 0)
+        source = f"도토리와인 실구매가 ({cnt}건)" if cnt else "도토리와인 실구매가"
+    conn.execute(
+        "UPDATE wines SET domestic_street_krw = ?, domestic_price_source = ? WHERE id = ?",
+        (ref, source, wine_id),
+    )
+    return ref
+
+
 def build_domestic_reference_links(
     korean_name: str | None,
     english_name: str | None,
@@ -478,8 +526,10 @@ def build_domestic_reference_links(
     q_kr = re.sub(r"\b(19|20)\d{2}\b", "", (korean_name or english_name or "")).strip()
     q_kr = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", q_kr).strip()
     q_enc = quote_plus(q_kr[:45])
+    q_en = re.sub(r"\b(19|20)\d{2}\b", "", english_name or "").strip()
+    asomm_q = quote_plus((q_en if q_en and not re.search(r"[가-힣]", q_en) else q_kr)[:60])
     return {
         "dotori_url": dotori_url or f"https://idataground.com/search?q={q_enc}",
-        "asommguide_url": "https://asommguide.com/",
+        "asommguide_url": f"https://asommguide.shop/search-results?q={asomm_q}",
         "winenara_url": f"https://www.winenara.com/shop/product/product_lists?sh_keyword={q_enc}",
     }

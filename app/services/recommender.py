@@ -8,7 +8,9 @@ Transparent 4-pillar breakdown (100점 만점):
        1.50x    : 27점 (일반 직구 적정 가격대)
        1.85x    : 10점 (시세 대비 다소 비쌈)
        >= 2.10x :  2점 (가격 메리트 낮음)
-   - 국내 구입가 대비 20% 이상 저렴한 경우 추가 가산(상한 50점 내)
+   - 국내 실구매가(직접입력·도토리) 대비 12%/25% 이상 저렴하면 +1.5/+3점 (상한 50점 내)
+   - 해외가가 없으면 국내가 대비 절약률로 채점, 둘 다 없으면 중립 22점
+     (상점 세일은 보너스 항목에서 한 번만 반영)
 2. 비비노 평가 (최대 25점)
    - 평점 + 리뷰 수 베이지안 보정(리뷰 적은 과대평가 방지)
 3. 빈티지 차트 평가 (최대 15점)
@@ -77,8 +79,8 @@ def _score_price_value(
                 pts = 14.0
             sign = f"{savings_domestic:,}원 절약" if savings_domestic >= 0 else f"{abs(savings_domestic):,}원 비쌈"
             return round(pts, 1), None, None, savings_domestic, f"국내 구입가 대비 {sign} ({save_pct:+.0f}%)"
-        base = 20.0 + min(10.0, max(0.0, discount_pct) * 0.35)
-        return round(base, 1), None, None, savings_domestic, "해외 평균가 매칭 대기(상점 할인율 반영)"
+        # Neutral price score; the store's own sale is credited once, in the bonus pillar
+        return 22.0, None, None, savings_domestic, "해외 평균가 매칭 대기 (가격 점수 중립 22점)"
 
     ratio = round(landed_krw / benchmark_krw, 3)
     expected_import_krw = int(round(benchmark_krw * EXPECTED_KR_IMPORT_MULTIPLIER))
