@@ -368,3 +368,34 @@ def evaluate_vintage(
         note=desc,
         drink_window=window,
     )
+
+
+def chart_for(
+    *,
+    country: str | None = None,
+    region: str | None = None,
+    sub_region: str | None = None,
+    wine_type: str | None = None,
+) -> dict[str, Any] | None:
+    """The regional vintage chart that applies to a wine (for the vintage comparison view)."""
+    key = _resolve_chart_key(country=country, region=region, sub_region=sub_region, wine_type=wine_type)
+    if not key or key not in VINTAGE_CHARTS:
+        return None
+    label, scores = VINTAGE_CHARTS[key]
+    return {
+        "key": key,
+        "label": label,
+        "points": [{"vintage": y, "score": s} for y, s in sorted(scores.items())],
+    }
+
+
+def all_charts() -> list[dict[str, Any]]:
+    """Every regional chart, in display order (for the vintage chart table)."""
+    return [
+        {
+            "key": key,
+            "label": label,
+            "points": [{"vintage": y, "score": s} for y, s in sorted(scores.items())],
+        }
+        for key, (label, scores) in VINTAGE_CHARTS.items()
+    ]

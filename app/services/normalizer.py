@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import html
 import re
 import unicodedata
 
-from app.services.geography import match_text
+from app.services.geography import GeoMatch, _default_grape, match_text, merge_geo
+from app.services.producers import match_producer, vendor_confirmed
+
+
+def _default_grape_for(geo: GeoMatch) -> str | None:
+    return _default_grape(geo.country, geo.region, geo.sub_region) if geo.sub_region else None
 
 
 @dataclass
@@ -45,6 +51,7 @@ NON_WINE_KEYWORDS = (
     "테이스팅 박스", "tasting box", "아이스팩", "보관 서비스", "배송비", "스티로폼",
     "뽑기", "티켓", "럭키박스", "럭키드로우", "lucky draw", "raffle", "ticket",
     "개인결제", "차액결제", "추가결제", "보관료", "셀러링", "선물포장", "쇼핑백",
+    "결제", "qa용", "테스트 상품", "test product",
 )
 
 PROMO_BRACKET_RE = re.compile(r"\[[^\]]*\]|\(공동구매\)|\(라벨\s*손상\)|\(레이블\s*불량\)|\(OC\)|\(OWC\)", re.I)
@@ -354,8 +361,10 @@ def normalize_wine(
     raw_type: str | None = None,
     body_text: str | None = None,
     tags: list[str] | None = None,
+    store_code: str | None = None,
 ) -> NormalizedWine:
     """Normalize a raw store listing into structured wine fields including sub-region, grapes & style."""
+    raw_title = html.unescape(raw_title or "")
     full_text = f"{raw_title} {vendor or ''} {' '.join(tags or [])}"
     low_title = raw_title.lower()
 
@@ -382,9 +391,29 @@ def normalize_wine(
     body_head = (body_text or "")[:800]
     volume_ml = _detect_volume_ml(f"{raw_title} {body_head[:300]}")
     wine_type = _detect_wine_type(f"{cleaned_title} {body_head[:400]}", raw_type=raw_type)
-    country, region, sub_region, default_grape = _detect_region_hierarchy(
-        f"{cleaned_title} {vendor or ''}", body_head
-    )
+    # Producer: curated dictionary > vendor confirmed by the title > "Domaine X" style prefix.
+    # A raw vendor is never trusted on its own (stores put their own name, importer or codes there).
+    producer_hit = match_producer(cleaned_title)
+    confirmed_vendor = vendor_confirmed(vendor, cleaned_title, store_code)
+    if producer_hit:
+        producer = producer_hit.name
+    else:
+        # Other names ("Domaine X", shared prefixes) are inferred over the whole catalogue
+        # by producers.infer_producers, which can see several titles of the same house.
+        producer = confirmed_vendor
+
+    title_geo = match_text(f"{cleaned_title} {confirmed_vendor or ''}", body_head)
+    geo = title_geo
+    if producer_hit and producer_hit.geo.depth:
+        pg = producer_hit.geo
+        # A producer's home village is a guess for most of its wines (a Burgundy domaine
+        # bottles many villages; "Bourgogne Rouge Coche-Dury" is not a Meursault), so the
+        # producer only fills levels the title does not name, and never adds a Burgundy village.
+        if pg.region == "Burgundy" or title_geo.depth >= 2:
+            pg = GeoMatch(pg.country, pg.region)
+        geo = merge_geo(title_geo, pg) if title_geo.depth else pg
+    country, region, sub_region = geo.country, geo.region, geo.sub_region
+    default_grape = geo.default_grape or _default_grape_for(geo)
     grapes = _detect_grapes(f"{cleaned_title} {body_head}", default_grape, wine_type, region)
     tasting_notes, aroma_tags = _extract_tasting_notes_and_aromas(
         body_text,
@@ -402,8 +431,12 @@ def normalize_wine(
         from_body = _extract_english_from_body(body_text)
         if from_body:
             english_name = from_body
-        elif vendor and not _contains_korean(vendor):
-            english_name = f"{vendor} {vintage}" if vintage and str(vintage) not in vendor else vendor
+        elif confirmed_vendor and not _contains_korean(confirmed_vendor):
+            english_name = (
+                f"{confirmed_vendor} {vintage}"
+                if vintage and str(vintage) not in confirmed_vendor
+                else confirmed_vendor
+            )
         else:
             latin = re.sub(r"[가-힣]+", " ", cleaned_title)
             latin = re.sub(r"\s+", " ", latin).strip()
@@ -416,8 +449,6 @@ def normalize_wine(
     canonical_name = korean_name or english_name
     key_source = english_name if not _contains_korean(english_name) else canonical_name
     wine_key = make_wine_key(key_source, vintage, volume_ml)
-
-    producer = vendor.strip() if vendor and vendor.strip() else None
 
     return NormalizedWine(
         wine_key=wine_key,

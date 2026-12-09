@@ -19,6 +19,8 @@
 
       <nav class="nav-tabs" role="tablist">
         <button class="nav-tab active" data-tab="deals" role="tab">추천 와인</button>
+        <button class="nav-tab" data-tab="changes" role="tab">가격 변동</button>
+        <button class="nav-tab" data-tab="vintages" role="tab">빈티지 차트</button>
         <button class="nav-tab" data-tab="alerts" role="tab">
           실시간 알림 <span class="nav-badge hidden" id="nav-alert-badge">0</span>
         </button>
@@ -64,6 +66,21 @@
 
     <!-- TAB 1: Recommendations -->
     <section class="tab-panel active" id="panel-deals">
+      <!-- Price drops / new lows strip -->
+      <section class="deal-strip hidden" id="deal-strip">
+        <div class="deal-strip-head">
+          <div>
+            <h2>최저가 갱신 · 가격 인하</h2>
+            <p>최근 7일 사이 직구몰 판매가(현지 통화 기준)가 내려간 와인입니다. 환율 변동만으로 바뀐 가격은 넣지 않습니다.</p>
+          </div>
+          <button class="btn-link" id="btn-strip-all">모두 보기 ›</button>
+        </div>
+        <div class="deal-strip-row" id="deal-strip-row"></div>
+      </section>
+
+      <!-- Enrichment progress (overseas prices still being looked up) -->
+      <div class="backlog-note hidden" id="backlog-note"></div>
+
       <!-- Filter Console -->
       <div class="filter-panel">
         <div class="filter-row primary-row">
@@ -172,6 +189,42 @@
 
       <!-- Pagination -->
       <div class="pagination" id="pagination"></div>
+    </section>
+
+    <!-- TAB: Price changes -->
+    <section class="tab-panel" id="panel-changes">
+      <div class="section-head">
+        <div>
+          <h2>직구 와인 가격 변동</h2>
+          <p class="muted">매일 수집한 판매가를 쌓아 비교합니다. 기준은 각 직구몰의 현지 통화 가격이라 환율 때문에 생긴 차이는 빠집니다. 🏆는 최근 180일 중 가장 싼 가격입니다.</p>
+        </div>
+      </div>
+      <div class="changes-controls">
+        <div class="seg" id="chg-direction">
+          <button data-v="down" class="on">▼ 인하</button>
+          <button data-v="up">▲ 인상</button>
+          <button data-v="all">전체</button>
+        </div>
+        <div class="seg" id="chg-days">
+          <button data-v="1">1일</button>
+          <button data-v="7" class="on">7일</button>
+          <button data-v="30">30일</button>
+          <button data-v="90">90일</button>
+        </div>
+        <select id="chg-store" aria-label="직구몰"><option value="">전체 직구몰</option></select>
+      </div>
+      <div id="changes-list" class="changes-list"></div>
+    </section>
+
+    <!-- TAB: Vintage charts -->
+    <section class="tab-panel" id="panel-vintages">
+      <div class="section-head">
+        <div>
+          <h2>산지별 빈티지 차트</h2>
+          <p class="muted">와인 애드버킷·와인 스펙테이터·디캔터 평가를 종합한 산지별 빈티지 점수(100점)입니다. 색이 진할수록 좋은 해이며, 칸마다 점수를 적어 두었습니다. 와인 상세에서는 해당 산지 차트와 판매 중인 다른 빈티지를 함께 보여줍니다.</p>
+        </div>
+      </div>
+      <div class="panel-card" id="vintage-heat"></div>
     </section>
 
     <!-- TAB 2: Real-Time Alerts -->
@@ -346,6 +399,7 @@
   <!-- Toast -->
   <div class="toast hidden" id="toast"></div>
 
+  <script src="/assets/charts.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

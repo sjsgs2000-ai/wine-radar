@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+from collections import Counter
+import html
 from datetime import datetime, timezone, timedelta
 import json
 import logging
@@ -13,6 +16,8 @@ import httpx
 from app.collectors import get_collector
 from app.config import (
     DEFAULT_CARD_FEE_RATE,
+    ENRICH_BATCH_SIZE,
+    ENRICH_CONCURRENCY,
     MAX_ENRICH_PER_RUN,
     MAX_ITEMS_PER_STORE,
     STORES,
@@ -24,7 +29,8 @@ from app.services.domestic_prices import recompute_domestic_reference
 from app.services.enrichment import adjust_vivino_price_usd, enrich_wine_record
 from app.services.fx import get_cached_fx_rates, refresh_fx_rates
 from app.services.geography import GeoMatch, geo_from_stored, merge_geo
-from app.services.normalizer import normalize_wine
+from app.services.normalizer import PROMO_BRACKET_RE, normalize_wine
+from app.services.producers import infer_producers, match_producer, same_producer_key
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
 from app.services.vintage_chart import evaluate_vintage
@@ -134,12 +140,14 @@ async def run_collection_pipeline(
                     if res and (limit_per_store <= 0 or len(res) < limit_per_store):
                         fully_listed_stores.append(code)
                     for raw in res:
+                        raw.raw_title = html.unescape(raw.raw_title or "").strip()
                         norm = normalize_wine(
                             raw.raw_title,
                             vendor=raw.vendor,
                             raw_type=raw.raw_type,
                             body_text=raw.body_text,
                             tags=raw.tags,
+                            store_code=code,
                         )
                         if norm.is_non_wine:
                             continue
@@ -178,7 +186,7 @@ async def run_collection_pipeline(
                                 UPDATE wines SET
                                     english_name = COALESCE(NULLIF(english_name, ''), ?),
                                     korean_name = COALESCE(korean_name, ?),
-                                    producer = COALESCE(producer, ?),
+                                    producer = COALESCE(?, producer),
                                     wine_type = CASE WHEN wine_type = 'Unknown' THEN ? ELSE wine_type END,
                                     region = ?,
                                     sub_region = ?,
@@ -220,10 +228,9 @@ async def run_collection_pipeline(
                                     wine_id,
                                 ),
                             )
-                            needs_enrich = (
-                                existing_wine["enriched_at"] is None
-                                or existing_wine["fair_price_krw"] is None
-                            )
+                            # Never-enriched wines are done in this run; ones whose overseas
+                            # price was not found are retried by the backlog with backoff.
+                            needs_enrich = existing_wine["enriched_at"] is None
                         else:
                             w_cur = conn.execute(
                                 """
@@ -345,14 +352,15 @@ async def run_collection_pipeline(
                         if needs_enrich and wine_id not in seen_enrich_wine_ids and raw.in_stock:
                             seen_enrich_wine_ids.add(wine_id)
                             enrich_candidates.append(
-                                (
-                                    wine_id,
-                                    code,
-                                    raw.url,
-                                    norm.english_name,
-                                    norm.vintage,
-                                    norm.country,
-                                    norm.korean_name,
+                                EnrichCandidate(
+                                    wine_id=wine_id,
+                                    store_code=code,
+                                    url=raw.url,
+                                    english_name=norm.english_name,
+                                    vintage=norm.vintage,
+                                    country=norm.country,
+                                    korean_name=norm.korean_name,
+                                    producer=norm.producer,
                                 )
                             )
 
@@ -371,41 +379,10 @@ async def run_collection_pipeline(
             enriched_count = 0
 
             if ordered_candidates:
-                async with httpx.AsyncClient(
-                    follow_redirects=True,
-                    headers={"User-Agent": USER_AGENT},
-                ) as client:
-                    sem = asyncio.Semaphore(2)
+                enriched_count = await _enrich_batch(ordered_candidates, fx_rates)
 
-                    async def _worker(cand: tuple[int, str, str, str, int | None, str | None, str | None]):
-                        wid, scode, ourl, ename, vint, ctry, kname = cand
-                        async with sem:
-                            data = await enrich_wine_record(
-                                client,
-                                store_code=scode,
-                                offer_url=ourl,
-                                english_name=ename,
-                                vintage=vint,
-                                fx_rates=fx_rates,
-                                country_hint=ctry,
-                                korean_name=kname,
-                            )
-                            return wid, data
-
-                    enriched_results = await asyncio.gather(
-                        *(_worker(c) for c in ordered_candidates),
-                        return_exceptions=True,
-                    )
-
-                with get_conn() as conn:
-                    for res in enriched_results:
-                        if isinstance(res, Exception):
-                            continue
-                        wid, edata = res
-                        apply_enrichment(conn, wid, edata, usd_rate)
-                        if edata.vivino_rating or edata.fair_price_krw or edata.domestic_price_avg_krw:
-                            enriched_count += 1
-
+            with get_conn() as conn:
+                resolve_catalogue_producers(conn)
             _delete_orphan_wines()
             rescore_all_offers(fx_rates=fx_rates, record_snapshot=True)
 
@@ -482,6 +459,7 @@ def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> No
     conn.execute(
         """
         UPDATE wines SET
+            producer = COALESCE(producer, ?),
             vivino_rating = COALESCE(?, vivino_rating),
             vivino_ratings_count = COALESCE(?, vivino_ratings_count),
             vivino_url = COALESCE(?, vivino_url),
@@ -520,6 +498,7 @@ def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> No
         WHERE id = ?
         """,
         (
+            getattr(edata, "producer", None),
             edata.vivino_rating,
             edata.vivino_ratings_count,
             edata.vivino_url,
@@ -585,13 +564,160 @@ def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> No
     recompute_domestic_reference(conn, wine_id)
 
 
-def _interleave_by_store(
-    candidates: list[tuple[int, str, str, str, int | None, str | None, str | None]]
-) -> list[tuple[int, str, str, str, int | None, str | None, str | None]]:
-    buckets: dict[str, list[tuple[int, str, str, str, int | None, str | None, str | None]]] = {}
+@dataclass
+class EnrichCandidate:
+    wine_id: int
+    store_code: str
+    url: str
+    english_name: str
+    vintage: int | None
+    country: str | None
+    korean_name: str | None
+    producer: str | None
+
+
+# Retry delays (hours) after an enrichment that found no overseas price
+ENRICH_BACKOFF_HOURS = (6, 24, 72, 168)
+_enrich_lock = asyncio.Lock()
+
+
+async def _enrich_batch(cands: list[EnrichCandidate], fx_rates: dict[str, float]) -> int:
+    """Enrich wines concurrently (polite to Vivino/Dotori) and persist results + retry schedule."""
+    if not cands:
+        return 0
+    usd_rate = float(fx_rates.get("USD", 1380.0))
+    async with httpx.AsyncClient(follow_redirects=True, headers={"User-Agent": USER_AGENT}) as client:
+        sem = asyncio.Semaphore(ENRICH_CONCURRENCY)
+
+        async def _worker(c: EnrichCandidate):
+            async with sem:
+                data = await enrich_wine_record(
+                    client,
+                    store_code=c.store_code,
+                    offer_url=c.url,
+                    english_name=c.english_name,
+                    vintage=c.vintage,
+                    fx_rates=fx_rates,
+                    country_hint=c.country,
+                    korean_name=c.korean_name,
+                    producer=c.producer,
+                )
+                return c.wine_id, data
+
+        results = await asyncio.gather(*(_worker(c) for c in cands), return_exceptions=True)
+
+    found = 0
+    now = datetime.now(timezone.utc)
+    with get_conn() as conn:
+        for c, res in zip(cands, results):
+            if isinstance(res, Exception):
+                logger.debug("Enrichment failed for wine %s: %s", c.wine_id, res)
+                _schedule_retry(conn, c.wine_id, now)
+                continue
+            wid, edata = res
+            apply_enrichment(conn, wid, edata, usd_rate)
+            if edata.vivino_price_usd or edata.fair_price_krw:
+                conn.execute(
+                    "UPDATE wines SET enrich_attempts = 0, enrich_next_at = NULL WHERE id = ?", (wid,)
+                )
+            else:
+                _schedule_retry(conn, wid, now)
+            if edata.vivino_rating or edata.fair_price_krw or edata.domestic_price_avg_krw:
+                found += 1
+    return found
+
+
+def _schedule_retry(conn: Any, wine_id: int, now: datetime) -> None:
+    row = conn.execute("SELECT enrich_attempts FROM wines WHERE id = ?", (wine_id,)).fetchone()
+    attempts = int(row["enrich_attempts"] or 0) if row else 0
+    hours = ENRICH_BACKOFF_HOURS[min(attempts, len(ENRICH_BACKOFF_HOURS) - 1)]
+    conn.execute(
+        "UPDATE wines SET enrich_attempts = ?, enrich_next_at = ?, enriched_at = COALESCE(enriched_at, ?) WHERE id = ?",
+        (attempts + 1, (now + timedelta(hours=hours)).isoformat(), now.isoformat(), wine_id),
+    )
+
+
+def enrichment_backlog_counts() -> dict[str, int]:
+    """How many in-stock wines still wait for an overseas price (for the status panel)."""
+    now_iso = _now_iso()
+    with get_conn() as conn:
+        row = conn.execute(
+            """
+            SELECT
+              SUM(CASE WHEN w.enriched_at IS NULL THEN 1 ELSE 0 END) AS never,
+              SUM(CASE WHEN w.enriched_at IS NOT NULL AND w.vivino_price_usd IS NULL AND w.fair_price_krw IS NULL
+                        AND w.ws_price_krw IS NULL AND w.ws_price_usd IS NULL THEN 1 ELSE 0 END) AS no_price,
+              SUM(CASE WHEN (w.enriched_at IS NULL OR (w.vivino_price_usd IS NULL AND w.fair_price_krw IS NULL
+                        AND w.ws_price_krw IS NULL AND w.ws_price_usd IS NULL))
+                        AND (w.enrich_next_at IS NULL OR w.enrich_next_at <= ?) THEN 1 ELSE 0 END) AS due,
+              COUNT(*) AS total
+            FROM wines w
+            WHERE EXISTS (SELECT 1 FROM offers o WHERE o.wine_id = w.id AND o.in_stock = 1)
+            """,
+            (now_iso,),
+        ).fetchone()
+    return {k: int(row[k] or 0) for k in ("never", "no_price", "due", "total")}
+
+
+async def run_enrichment_backlog(limit: int | None = None) -> dict[str, Any]:
+    """Look up overseas prices for wines that still lack one, a batch at a time.
+
+    Runs every few minutes from the scheduler (and on demand), so a newly listed wine gets
+    its Vivino price within minutes instead of waiting for the next daily collection.
+    Never-enriched wines come first, then those whose retry time has come.
+    """
+    if _enrich_lock.locked() or _pipeline_lock.locked():
+        return {"status": "busy"}
+    async with _enrich_lock:
+        batch = ENRICH_BATCH_SIZE if limit is None else limit
+        now_iso = _now_iso()
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT w.id AS wine_id, w.english_name, w.korean_name, w.vintage, w.country, w.producer,
+                       o.store_code, o.url
+                FROM wines w
+                JOIN offers o ON o.id = (
+                    SELECT o2.id FROM offers o2 WHERE o2.wine_id = w.id AND o2.in_stock = 1
+                    ORDER BY o2.buy_score DESC LIMIT 1
+                )
+                WHERE (w.enriched_at IS NULL
+                       OR (w.vivino_price_usd IS NULL AND w.fair_price_krw IS NULL
+                           AND w.ws_price_krw IS NULL AND w.ws_price_usd IS NULL))
+                  AND (w.enrich_next_at IS NULL OR w.enrich_next_at <= ?)
+                ORDER BY (w.enriched_at IS NOT NULL), w.enrich_attempts, o.landed_krw DESC
+                LIMIT ?
+                """,
+                (now_iso, batch),
+            ).fetchall()
+        cands = [
+            EnrichCandidate(
+                wine_id=r["wine_id"],
+                store_code=r["store_code"],
+                url=r["url"],
+                english_name=r["english_name"] or r["korean_name"] or "",
+                vintage=r["vintage"],
+                country=r["country"],
+                korean_name=r["korean_name"],
+                producer=r["producer"],
+            )
+            for r in rows
+        ]
+        if not cands:
+            return {"status": "idle", "processed": 0, "found": 0, **enrichment_backlog_counts()}
+        fx_rates = get_cached_fx_rates()
+        found = await _enrich_batch(cands, fx_rates)
+        with get_conn() as conn:
+            resolve_catalogue_producers(conn)
+        rescore_all_offers(fx_rates=fx_rates, record_snapshot=False)
+        return {"status": "ok", "processed": len(cands), "found": found, **enrichment_backlog_counts()}
+
+
+def _interleave_by_store(candidates: list[EnrichCandidate]) -> list[EnrichCandidate]:
+    buckets: dict[str, list[EnrichCandidate]] = {}
     for c in candidates:
-        buckets.setdefault(c[1], []).append(c)
-    out: list[tuple[int, str, str, str, int | None, str | None, str | None]] = []
+        buckets.setdefault(c.store_code, []).append(c)
+    out: list[EnrichCandidate] = []
     while any(buckets.values()):
         for key in list(buckets.keys()):
             if buckets[key]:
@@ -599,7 +725,7 @@ def _interleave_by_store(
     return out
 
 
-GEO_SCHEMA_VERSION = "2"
+GEO_SCHEMA_VERSION = "3"  # 3: producer dictionary, vendor validation, catalogue inference
 
 
 def _delete_orphan_wines() -> int:
@@ -654,16 +780,25 @@ def backfill_wine_metadata_and_vintages() -> int:
             SELECT w.id, w.canonical_name, w.english_name, w.korean_name, w.producer,
                    w.vintage, w.is_nv, w.wine_type, w.region, w.sub_region, w.country,
                    w.grapes, w.aroma_tags_json,
-                   (SELECT o.raw_title FROM offers o WHERE o.wine_id = w.id ORDER BY o.last_seen_at DESC LIMIT 1) AS raw_title
+                   (SELECT o.raw_title FROM offers o WHERE o.wine_id = w.id ORDER BY o.last_seen_at DESC LIMIT 1) AS raw_title,
+                   (SELECT o.store_code FROM offers o WHERE o.wine_id = w.id ORDER BY o.last_seen_at DESC LIMIT 1) AS store_code
             FROM wines w
             """
         ).fetchall()
 
         for w in wines:
-            title_src = " ".join(
-                p for p in (w["raw_title"], w["canonical_name"], w["english_name"], w["producer"]) if p
+            title_src = w["raw_title"] or w["canonical_name"] or w["english_name"] or ""
+            # The stored producer may be a store/importer label from older versions: it is
+            # only kept when the title confirms it (normalize_wine validates the vendor).
+            norm = normalize_wine(title_src, vendor=w["producer"], store_code=w["store_code"])
+            # Older versions used the store vendor (often an importer such as "Millesimes")
+            # as the English name of Korean-titled wines: re-derive it when that happened.
+            fix_english = bool(
+                w["producer"]
+                and w["english_name"]
+                and norm.producer != w["producer"]
+                and w["english_name"].startswith(w["producer"])
             )
-            norm = normalize_wine(title_src or "", vendor=w["producer"])
             geo = merge_geo(
                 GeoMatch(norm.country, norm.region, norm.sub_region),
                 geo_from_stored(w["country"], w["region"], w["sub_region"]),
@@ -700,6 +835,8 @@ def backfill_wine_metadata_and_vintages() -> int:
                     vintage_grade = ?,
                     vintage_note = ?,
                     drink_window = ?,
+                    producer = ?,
+                    english_name = CASE WHEN ? THEN ? ELSE english_name END,
                     updated_at = ?
                 WHERE id = ?
                 """,
@@ -718,12 +855,99 @@ def backfill_wine_metadata_and_vintages() -> int:
                     v_assess.grade,
                     v_assess.note,
                     v_assess.drink_window,
+                    norm.producer,
+                    1 if fix_english else 0,
+                    norm.english_name,
                     now_iso,
                     w["id"],
                 ),
             )
             updated += 1
+        resolve_catalogue_producers(conn)
     return updated
+
+
+def resolve_catalogue_producers(conn: Any) -> dict[str, int]:
+    """Fill missing producers and places using the whole catalogue.
+
+    1. Producers shared by several titles ("Peter Michael ...", "도멘 고비 ...") or a
+       leading "Domaine X" name (``infer_producers``).
+    2. Producer -> place: the curated producer table, else the place most other wines of
+       the same producer already have (only when they agree).
+    """
+    rows = conn.execute(
+        """
+        SELECT w.id, w.producer, w.country, w.region, w.sub_region, w.canonical_name,
+               w.vintage, w.is_nv, w.wine_type,
+               (SELECT o.raw_title FROM offers o WHERE o.wine_id = w.id ORDER BY o.last_seen_at DESC LIMIT 1) AS raw_title
+        FROM wines w
+        """
+    ).fetchall()
+    titles = {
+        r["id"]: PROMO_BRACKET_RE.sub("", html.unescape(r["raw_title"] or r["canonical_name"] or "")).strip()
+        for r in rows
+    }
+    inferred = infer_producers(titles)
+    producers: dict[int, str | None] = {}
+    filled_producer = 0
+    for r in rows:
+        prod = r["producer"]
+        if not prod and r["id"] in inferred:
+            prod = inferred[r["id"]]
+            conn.execute("UPDATE wines SET producer = ? WHERE id = ?", (prod, r["id"]))
+            filled_producer += 1
+        producers[r["id"]] = prod
+
+    # Votes: producer key -> list of known places
+    votes: dict[str, list[tuple[str, str | None]]] = {}
+    for r in rows:
+        key = same_producer_key(producers[r["id"]])
+        if key and r["country"]:
+            votes.setdefault(key, []).append((r["country"], r["region"]))
+
+    filled_geo = 0
+    for r in rows:
+        if r["country"] and r["region"]:
+            continue
+        prod = producers[r["id"]]
+        if not prod:
+            continue
+        current = GeoMatch(r["country"], r["region"], r["sub_region"])
+        hit = match_producer(prod)
+        cand = hit.geo if hit and hit.geo.depth else GeoMatch()
+        if cand.region == "Burgundy" or current.depth >= 2:
+            cand = GeoMatch(cand.country, cand.region)  # no guessed village (see normalizer)
+        if not cand.depth:
+            vs = votes.get(same_producer_key(prod) or "", [])
+            if len(vs) >= 2:
+                countries = Counter(c for c, _ in vs)
+                top_c, n_c = countries.most_common(1)[0]
+                if n_c / len(vs) >= 0.75:
+                    regions = Counter(rg for c, rg in vs if c == top_c and rg)
+                    top_r = None
+                    if regions:
+                        rg, n_r = regions.most_common(1)[0]
+                        if n_r / n_c >= 0.75:
+                            top_r = rg
+                    cand = GeoMatch(top_c, top_r)
+        new = merge_geo(current, cand)
+        if new != current and new.depth > current.depth:
+            va = evaluate_vintage(
+                vintage=r["vintage"],
+                is_nv=bool(r["is_nv"]),
+                country=new.country,
+                region=new.region,
+                sub_region=new.sub_region,
+                wine_type=r["wine_type"],
+            )
+            conn.execute(
+                """UPDATE wines SET country = ?, region = ?, sub_region = ?,
+                       vintage_score = ?, vintage_grade = ?, vintage_note = ?, drink_window = ?
+                   WHERE id = ?""",
+                (new.country, new.region, new.sub_region, va.score, va.grade, va.note, va.drink_window, r["id"]),
+            )
+            filled_geo += 1
+    return {"producers": filled_producer, "geo": filled_geo}
 
 
 def rescore_all_offers(

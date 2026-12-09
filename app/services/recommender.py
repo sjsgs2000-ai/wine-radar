@@ -9,7 +9,9 @@ Transparent 4-pillar breakdown (100점 만점):
        1.85x    : 10점 (시세 대비 다소 비쌈)
        >= 2.10x :  2점 (가격 메리트 낮음)
    - 국내 실구매가(직접입력·도토리) 대비 12%/25% 이상 저렴하면 +1.5/+3점 (상한 50점 내)
-   - 해외가가 없으면 국내가 대비 절약률로 채점, 둘 다 없으면 중립 22점
+   - 해외가가 아직 없으면 '잠정' 점수: 국내가 ÷ 1.9 를 해외가 추정치로 같은 곡선에 넣되
+     중립 22점 쪽으로 60%만 반영(최대 약 39점) → 국내가만 있는 와인이 해외가 확인된
+     와인보다 유리해지지 않음. 둘 다 없으면 중립 22점.
      (상점 세일은 보너스 항목에서 한 번만 반영)
 2. 비비노 평가 (최대 25점)
    - 평점 + 리뷰 수 베이지안 보정(리뷰 적은 과대평가 방지)
@@ -34,6 +36,24 @@ from dataclasses import dataclass, asdict
 from typing import Any
 
 EXPECTED_KR_IMPORT_MULTIPLIER = 1.50
+# Korean retail is typically ~1.9x the overseas ex-tax average (tax ~46-68% + import margin).
+DOMESTIC_TO_OVERSEAS = 1.9
+NEUTRAL_PRICE_PTS = 22.0
+# How much of an estimate-based price score is kept (the rest is pulled back to neutral)
+ESTIMATE_WEIGHT = 0.6
+
+
+def _ratio_points(ratio: float) -> float:
+    """Price points (0-50) for landed / overseas-benchmark ratio."""
+    if ratio <= 1.00:
+        return 50.0
+    if ratio <= 1.25:
+        return 50.0 - (ratio - 1.00) * 40.0  # 1.00->50, 1.25->40
+    if ratio <= 1.50:
+        return 40.0 - (ratio - 1.25) * 52.0  # 1.25->40, 1.50->27
+    if ratio <= 1.85:
+        return 27.0 - (ratio - 1.50) * 48.6  # 1.50->27, 1.85->10
+    return max(2.0, 10.0 - (ratio - 1.85) * 16.0)
 
 
 @dataclass
@@ -49,6 +69,7 @@ class RecommendationResult:
     critic_deal_score: float
     bonus_detail: dict[str, Any]
     reason: str
+    provisional: bool = False  # no overseas benchmark yet: price pillar is an estimate
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -64,42 +85,40 @@ def _score_price_value(
     savings_domestic = (domestic_krw - landed_krw) if (domestic_krw and domestic_krw > 0 and landed_krw > 0) else None
 
     if not benchmark_krw or benchmark_krw <= 0 or landed_krw <= 0:
-        # If we have domestic Korean price even without Vivino price, reflect savings vs domestic!
+        # No overseas price yet. A domestic price is turned into an overseas estimate and
+        # scored on the SAME curve, but only partly (pulled toward neutral), so a wine with
+        # just a Korean price can never outrank one whose overseas price is verified.
         if savings_domestic is not None and domestic_krw:
+            est_overseas = domestic_krw / DOMESTIC_TO_OVERSEAS
+            est_ratio = landed_krw / est_overseas
+            curve = _ratio_points(est_ratio)
+            pts = NEUTRAL_PRICE_PTS + (curve - NEUTRAL_PRICE_PTS) * ESTIMATE_WEIGHT
             save_pct = (savings_domestic / domestic_krw) * 100.0
-            if save_pct >= 35:
-                pts = 42.0
-            elif save_pct >= 20:
-                pts = 35.0
-            elif save_pct >= 10:
-                pts = 28.0
-            elif save_pct >= 0:
-                pts = 22.0
-            else:
-                pts = 14.0
             sign = f"{savings_domestic:,}원 절약" if savings_domestic >= 0 else f"{abs(savings_domestic):,}원 비쌈"
-            return round(pts, 1), None, None, savings_domestic, f"국내 구입가 대비 {sign} ({save_pct:+.0f}%)"
+            return (
+                round(pts, 1),
+                None,
+                None,
+                savings_domestic,
+                f"잠정: 국내 구입가 대비 {sign} ({save_pct:+.0f}%) · 해외가 확인 중",
+            )
         # Neutral price score; the store's own sale is credited once, in the bonus pillar
-        return 22.0, None, None, savings_domestic, "해외 평균가 매칭 대기 (가격 점수 중립 22점)"
+        return NEUTRAL_PRICE_PTS, None, None, savings_domestic, "잠정: 해외 평균가 확인 중 (가격 점수 중립 22점)"
 
     ratio = round(landed_krw / benchmark_krw, 3)
     expected_import_krw = int(round(benchmark_krw * EXPECTED_KR_IMPORT_MULTIPLIER))
     savings = expected_import_krw - landed_krw
+    pts = _ratio_points(ratio)
 
     if ratio <= 1.00:
-        pts = 50.0
         note = f"해외 평균가 대비 {ratio:.2f}배 (배송·세금 포함인데도 해외가 이하)"
     elif ratio <= 1.25:
-        pts = 50.0 - (ratio - 1.00) * 40.0  # 1.00->50, 1.25->40
         note = f"해외 평균가 대비 {ratio:.2f}배 (직구 예상가 대비 {savings:,}원 절약)"
     elif ratio <= 1.50:
-        pts = 40.0 - (ratio - 1.25) * 52.0  # 1.25->40, 1.50->27
         note = f"해외 평균가 대비 {ratio:.2f}배 (합리적 직구 가격대)"
     elif ratio <= 1.85:
-        pts = 27.0 - (ratio - 1.50) * 48.6  # 1.50->27, 1.85->10
         note = f"해외 평균가 대비 {ratio:.2f}배 (시세 대비 다소 높음)"
     else:
-        pts = max(2.0, 10.0 - (ratio - 1.85) * 16.0)
         note = f"해외 평균가 대비 {ratio:.2f}배 (가격 메리트 낮음)"
 
     # Domestic price verification boost (up to +3 pts within 50 cap when significantly cheaper than KR domestic)
@@ -121,7 +140,8 @@ def _score_price_value(
 def _score_vivino(rating: float | None, count: int | None) -> tuple[float, str]:
     """Return (score_0_to_25, note) using Bayesian confidence weighting."""
     if not rating or rating <= 0:
-        return 10.0, "비비노 평점 미등록"
+        # Same points as the Bayesian prior (3.90): an unrated wine is "unknown", not "bad".
+        return 11.5, "비비노 평점 확인 전 (중립 11.5점)"
 
     n = max(0, int(count or 0))
     m = 35.0
@@ -285,4 +305,5 @@ def evaluate_offer(
         critic_deal_score=bonus_pts,
         bonus_detail=bonus_detail,
         reason=" · ".join(reason_parts),
+        provisional=not (benchmark_krw and benchmark_krw > 0),
     )

@@ -60,6 +60,7 @@ class ReferenceQuote:
 
 @dataclass
 class EnrichmentData:
+    producer: str | None = None  # Vivino winery name
     vivino_rating: float | None = None
     vivino_ratings_count: int | None = None
     vivino_url: str | None = None
@@ -151,6 +152,43 @@ def _norm_tokens(text: str) -> set[str]:
         "classe", "5eme", "2eme", "3eme", "4eme", "vineyards", "winery",
     }
     return {t for t in ascii_s.split() if len(t) >= 2 and t not in stop and not t.isdigit()}
+
+
+# Tokens shared by thousands of wines: a match on these alone says nothing about the wine
+# ("Kusuda Pinot Noir" must not match "Pacific Pinot Pinot Noir").
+GENERIC_WINE_TOKENS = {
+    "pinot", "noir", "gris", "grigio", "blanc", "chardonnay", "cabernet", "sauvignon", "franc",
+    "merlot", "syrah", "shiraz", "grenache", "garnacha", "tempranillo", "riesling", "gamay",
+    "nebbiolo", "sangiovese", "malbec", "zinfandel", "chenin", "viognier", "mourvedre",
+    "monastrell", "carmenere", "pinotage", "verdejo", "albarino", "gewurztraminer", "gruner",
+    "veltliner", "moscato", "muscat", "semillon", "petit", "verdot", "rouge", "rose", "rosado",
+    "blanco", "tinto", "rosso", "bianco", "brut", "extra", "nature", "reserve", "reserva",
+    "riserva", "grand", "grande", "gran", "premier", "1er", "cuvee", "vieilles", "vignes", "old",
+    "vines", "estate", "selection", "classic", "classique", "village", "villages", "vin",
+    "vino", "sec", "demi", "millesime", "sparkling", "champagne", "bourgogne", "bordeaux",
+    "napa", "valley", "sonoma", "coast", "county", "superiore", "classico", "single", "vineyard",
+    "organic", "bio", "blend", "family", "wines", "cellars", "nv", "mv",
+}
+
+
+def with_producer(name: str, producer: str | None) -> str:
+    """Prefix a (Latin) producer when the listing title leaves it out ("Meursault Perrières")."""
+    if not producer or re.search(r"[가-힣]", producer):
+        return name or ""
+    p_tokens = _distinct(_norm_tokens(producer))
+    if not p_tokens:
+        return name or ""
+    if not name or re.search(r"[가-힣]", name):
+        # Producer + a Korean cuvée name would match the house's best-known wine instead;
+        # Korean titles get their English name from Dotori (see enrich_wine_record).
+        return name or ""
+    if p_tokens <= _norm_tokens(name):
+        return name
+    return f"{producer} {name}"
+
+
+def _distinct(tokens: set[str]) -> set[str]:
+    return {t for t in tokens if t not in GENERIC_WINE_TOKENS}
 
 
 def _clean_vivino_query_no_vintage(english_name: str) -> str:
@@ -371,6 +409,7 @@ async def fetch_vivino_enrichment(
     vintage: int | None,
     country_hint: str | None,
     fx_rates: dict[str, float],
+    producer: str | None = None,
 ) -> tuple[EnrichmentData, ReferenceQuote | None]:
     """Query Vivino WITHOUT vintage to collect all vintages of the exact same wine & compute stable median price."""
     data = EnrichmentData()
@@ -400,6 +439,12 @@ async def fetch_vivino_enrichment(
     q_tokens = _norm_tokens(english_name)
     if len(q_tokens) < 2:
         return data, None
+    q_distinct = _distinct(q_tokens)
+    if not q_distinct:
+        return data, None
+    # Producer tokens that must all appear in the candidate (avoids "Berthaut-Gerbet" ->
+    # "Vincent et Denis Berthaut"). Only Latin producer names are usable here.
+    prod_tokens = _distinct(_norm_tokens(producer or "")) if producer and not re.search(r"[가-힣]", producer) else set()
 
     # Group matches by wine.id after STRICT cuvée/tier/color & token compatibility check
     grouped_by_wine_id: dict[int, list[dict]] = {}
@@ -431,6 +476,14 @@ async def fetch_vivino_enrichment(
 
         # Strict threshold: avoid wrong producer or wrong climat (e.g. A.F. Gros vs Anne Gros)
         if overlap < min(2, len(q_tokens)) or rec < 0.50 or f1 < 0.52:
+            continue
+        # Distinctive words (producer / cuvée names, not grapes or styles) must match too.
+        cand_distinct = _distinct(cand_tokens)
+        d_overlap = len(q_distinct & cand_distinct)
+        if d_overlap == 0 or d_overlap / len(q_distinct) < 0.5:
+            continue
+        winery_tokens = _norm_tokens(winery)
+        if prod_tokens and not prod_tokens <= (winery_tokens | cand_tokens):
             continue
 
         wid_int = int(wid)
@@ -469,6 +522,10 @@ async def fetch_vivino_enrichment(
         data.vivino_url = f"https://www.vivino.com/{seo_name}/w/{best_wid}"
     else:
         data.vivino_url = f"https://www.vivino.com/w/{best_wid}"
+
+    winery_obj = wine_obj.get("winery") or {}
+    if winery_obj.get("name"):
+        data.producer = str(winery_obj["name"]).strip()
 
     region_obj = wine_obj.get("region") or {}
     if region_obj.get("name"):
@@ -535,9 +592,10 @@ async def enrich_wine_record(
     - Optional Wine21 tasting notes / 5-step style bars ONLY (zero Wine21 prices!)
     """
     combined = await extract_store_page_metadata(client, store_code, offer_url)
+    english_name = with_producer(english_name, producer)
 
     await asyncio.sleep(0.18)
-    viv_task = fetch_vivino_enrichment(client, english_name, vintage, country_hint, fx_rates)
+    viv_task = fetch_vivino_enrichment(client, english_name, vintage, country_hint, fx_rates, producer=producer)
     dotori_task = fetch_dotori_domestic_price(
         client, english_name=english_name, korean_name=korean_name, producer=producer
     )
@@ -551,7 +609,7 @@ async def enrich_wine_record(
 
     if not viv_data.vivino_price_usd and dotori_info and dotori_info.english_name:
         viv_data2, viv_quote2 = await fetch_vivino_enrichment(
-            client, dotori_info.english_name, vintage, country_hint, fx_rates
+            client, dotori_info.english_name, vintage, country_hint, fx_rates, producer=producer
         )
         if viv_data2.vivino_price_usd or viv_data2.vivino_rating:
             viv_data, viv_quote = viv_data2, viv_quote2
@@ -568,6 +626,8 @@ async def enrich_wine_record(
         combined.vivino_price_basis = viv_data.vivino_price_basis
     if viv_data.vivino_market_country:
         combined.vivino_market_country = viv_data.vivino_market_country
+    if viv_data.producer:
+        combined.producer = viv_data.producer
     if viv_data.region:
         combined.region = viv_data.region
     if viv_data.country:

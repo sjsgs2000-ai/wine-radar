@@ -8,8 +8,9 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
 from typing import Any
-from urllib.parse import quote_plus
+from urllib.parse import quote, quote_plus
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -27,6 +28,7 @@ from app.config import (
     CORS_ORIGINS,
     DAILY_COLLECT_HOUR,
     DAILY_COLLECT_MINUTE,
+    ENRICH_INTERVAL_MINUTES,
     STORES,
     USER_AGENT,
 )
@@ -50,10 +52,13 @@ from app.services.domestic_prices import build_domestic_reference_links, recompu
 from app.services.enrichment import enrich_wine_record
 from app.services.fx import get_cached_fx_rates, get_fx_metadata, refresh_fx_rates
 from app.services.geography import country_order, geo_labels
+from app.services.vintage_chart import all_charts, chart_for
 from app.services.pipeline import (
     KST,
     apply_enrichment,
+    enrichment_backlog_counts,
     ensure_geo_backfill,
+    run_enrichment_backlog,
     rescore_all_offers,
     run_collection_pipeline,
 )
@@ -125,6 +130,19 @@ async def _scheduled_instant_watch_job() -> None:
         logger.debug("Instant watch skipped/failed: %s", exc)
 
 
+async def _scheduled_enrichment_backlog_job() -> None:
+    """Every few minutes: fetch overseas prices for wines that still have none."""
+    try:
+        res = await run_enrichment_backlog()
+        if res.get("status") == "ok":
+            logger.info(
+                "Enrichment backlog: %s processed, %s found, %s still due",
+                res.get("processed"), res.get("found"), res.get("due"),
+            )
+    except Exception as exc:
+        logger.warning("Enrichment backlog failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -143,6 +161,14 @@ async def lifespan(_app: FastAPI):
             _scheduled_instant_watch_job,
             IntervalTrigger(minutes=30, timezone=KST),
             id="instant_drop_watch",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+        )
+        scheduler.add_job(
+            _scheduled_enrichment_backlog_job,
+            IntervalTrigger(minutes=max(1, ENRICH_INTERVAL_MINUTES), timezone=KST),
+            id="enrichment_backlog",
             replace_existing=True,
             max_instances=1,
             coalesce=True,
@@ -257,6 +283,15 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
     )
     d.update(geo_labels(d.get("country"), d.get("region"), d.get("sub_region")))
     d["has_domestic_price"] = bool(d.get("domestic_street_krw"))
+    # iDealwine (France) search link. Its terms prohibit bulk extraction, so WineRadar does not
+    # collect its catalogue; the user opens the search for one wine instead.
+    _idw_q = re.sub(r"[가-힣]+|\b(19|20)\d{2}\b", " ", d.get("english_name") or "").strip()
+    _idw_q = re.sub(r"\s+", " ", _idw_q)
+    d["idealwine_url"] = (
+        f"https://www.idealwine.com/fr/acheter-du-vin/recherche-{quote(_idw_q)}" if len(_idw_q) >= 3 else None
+    )
+    # Without an overseas benchmark the price pillar is provisional (see recommender)
+    d["price_verified"] = bool(d.get("benchmark_krw"))
     if not d.get("vivino_url"):
         q = quote_plus(d.get("english_name") or d.get("canonical_name") or "")
         d["vivino_search_url"] = f"https://www.vivino.com/search/wines?q={q}"
@@ -313,8 +348,25 @@ def health() -> dict[str, Any]:
         "stores_configured": len(STORES),
         "scheduler_active": scheduler.running,
         "next_daily_run_kst": next_run,
+        "enrichment_backlog": enrichment_backlog_counts(),
         "pricing_engine": "비비노 마켓 보정 해외가 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트(15점)",
     }
+
+
+def _median_ws_ratio() -> float | None:
+    """Median landed/overseas ratio of in-stock offers (an average is dragged up by outliers)."""
+    with get_conn() as conn:
+        vals = [
+            r[0]
+            for r in conn.execute(
+                "SELECT ws_ratio FROM offers WHERE in_stock = 1 AND ws_ratio IS NOT NULL ORDER BY ws_ratio"
+            ).fetchall()
+        ]
+    if not vals:
+        return None
+    mid = len(vals) // 2
+    med = vals[mid] if len(vals) % 2 else (vals[mid - 1] + vals[mid]) / 2
+    return round(float(med), 2)
 
 
 @app.get("/api/summary")
@@ -398,7 +450,7 @@ def get_summary() -> dict[str, Any]:
             "benchmarked_count": stats["benchmarked_count"] or 0,
             "domestic_matched_count": stats["domestic_matched_count"] or 0,
             "great_vintage_count": stats["great_vintage_count"] or 0,
-            "avg_ws_ratio": round(stats["avg_ws_ratio"], 2) if stats["avg_ws_ratio"] else None,
+            "avg_ws_ratio": _median_ws_ratio(),
             "wishlist_count": wishlist_cnt,
             "unread_alerts": unread_alerts,
         },
@@ -652,9 +704,211 @@ def get_offer_detail(offer_id: int) -> dict[str, Any]:
         peer_list.append(pd)
 
     offer["price_history"] = [dict(s) for s in snapshots]
+    with get_conn() as conn:
+        offer["wine_price_history"] = _wine_price_history(conn, offer["wine_id"])
+        offer["vintage_compare"] = _vintage_compare(conn, offer)
     offer["other_stores"] = peer_list
     offer["domestic_reports"] = [dict(dr) for dr in dom_reports]
     return offer
+
+
+_VINTAGE_TAG_RE = re.compile(r"-(?:\d{4}|nv)(?:-\d+ml)?$")
+
+
+def _wine_stem(wine_key: str | None) -> str | None:
+    """wine_key without its vintage/volume tail: identifies the same wine across vintages."""
+    if not wine_key:
+        return None
+    stem = _VINTAGE_TAG_RE.sub("", wine_key)
+    return stem if stem and stem != wine_key and len(stem) >= 6 else None
+
+
+def _wine_price_history(conn: Any, wine_id: int) -> list[dict[str, Any]]:
+    """Daily landed-price series of every store selling this wine (store currency + KRW)."""
+    rows = conn.execute(
+        """
+        SELECT o.id AS offer_id, o.store_code, o.currency, s.snapshot_date, s.list_price_fx,
+               s.landed_krw, s.in_stock
+        FROM offers o
+        JOIN price_snapshots s ON s.offer_id = o.id
+        WHERE o.wine_id = ? AND s.snapshot_date >= date('now', '-180 day')
+        ORDER BY o.id, s.snapshot_date
+        """,
+        (wine_id,),
+    ).fetchall()
+    series: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        cfg = STORES.get(r["store_code"])
+        sr = series.setdefault(
+            r["offer_id"],
+            {
+                "offer_id": r["offer_id"],
+                "store_code": r["store_code"],
+                "store_name": cfg.name if cfg else r["store_code"],
+                "currency": r["currency"],
+                "points": [],
+            },
+        )
+        sr["points"].append(
+            {
+                "date": r["snapshot_date"],
+                "landed_krw": r["landed_krw"],
+                "list_price_fx": r["list_price_fx"],
+                "in_stock": bool(r["in_stock"]),
+            }
+        )
+    return list(series.values())
+
+
+def _vintage_compare(conn: Any, offer: dict[str, Any]) -> dict[str, Any]:
+    """Regional vintage chart for this wine + the other vintages of the same wine on sale."""
+    chart = chart_for(
+        country=offer.get("country"),
+        region=offer.get("region"),
+        sub_region=offer.get("sub_region"),
+        wine_type=offer.get("wine_type"),
+    )
+    siblings: list[dict[str, Any]] = []
+    wk = conn.execute("SELECT wine_key FROM wines WHERE id = ?", (offer["wine_id"],)).fetchone()
+    stem = _wine_stem(wk["wine_key"] if wk else None)
+    if stem:
+        rows = conn.execute(
+            """
+            SELECT w.id AS wine_id, w.wine_key, w.vintage, w.is_nv, w.vintage_score, w.vintage_grade,
+                   w.vivino_rating, w.volume_ml,
+                   o.id AS offer_id, o.store_code, o.landed_krw, o.in_stock, o.buy_score
+            FROM wines w
+            JOIN offers o ON o.wine_id = w.id
+            WHERE w.wine_key LIKE ? ESCAPE '\\'
+            ORDER BY w.vintage, o.landed_krw
+            """,
+            (stem.replace("%", "\\%").replace("_", "\\_") + "-%",),
+        ).fetchall()
+        best: dict[int, dict[str, Any]] = {}
+        for r in rows:
+            if _wine_stem(r["wine_key"]) != stem or int(r["volume_ml"] or 750) != int(offer.get("volume_ml") or 750):
+                continue
+            cur = best.get(r["wine_id"])
+            key = (0 if r["in_stock"] else 1, r["landed_krw"] or 10**12)
+            if cur is None or key < cur["_key"]:
+                cfg = STORES.get(r["store_code"])
+                best[r["wine_id"]] = {
+                    "_key": key,
+                    "wine_id": r["wine_id"],
+                    "vintage": r["vintage"],
+                    "is_nv": bool(r["is_nv"]),
+                    "vintage_score": r["vintage_score"],
+                    "vintage_grade": r["vintage_grade"],
+                    "vivino_rating": r["vivino_rating"],
+                    "offer_id": r["offer_id"],
+                    "store_name": cfg.name if cfg else r["store_code"],
+                    "landed_krw": r["landed_krw"],
+                    "in_stock": bool(r["in_stock"]),
+                    "buy_score": r["buy_score"],
+                    "offers_count": 0,
+                }
+            best[r["wine_id"]]["offers_count"] += 1
+        siblings = sorted(
+            ({k: v for k, v in b.items() if k != "_key"} for b in best.values()),
+            key=lambda x: (x["vintage"] or 0),
+        )
+    return {"chart": chart, "vintages": siblings, "current_vintage": offer.get("vintage")}
+
+
+@app.get("/api/vintage-charts")
+def get_vintage_charts() -> dict[str, Any]:
+    return {"charts": all_charts()}
+
+
+@app.get("/api/price-changes")
+def get_price_changes(
+    days: int = Query(default=7, ge=1, le=90),
+    direction: str = Query(default="down", pattern="^(down|up|all)$"),
+    store: str | None = Query(default=None),
+    min_pct: float = Query(default=1.0, ge=0.0, le=90.0),
+    limit: int = Query(default=40, ge=1, le=200),
+) -> dict[str, Any]:
+    """Recent price moves of in-stock listings, measured in the store's own currency.
+
+    The reference is the most recent earlier daily snapshot whose price differs from the
+    current one, within the window, so FX swings alone never show up as a "price drop".
+    "new_low" marks prices at or below every snapshot of the last 180 days.
+    """
+    params: list[Any] = [f"-{days} day"]
+    store_sql = ""
+    if store:
+        store_sql = " AND o.store_code = ?"
+        params.append(store)
+
+    with get_conn() as conn:
+        conn_rows = conn.execute(
+            f"""
+            WITH prev AS (
+                SELECT s.offer_id, s.list_price_fx AS prev_fx, s.landed_krw AS prev_krw,
+                       s.snapshot_date AS prev_date,
+                       ROW_NUMBER() OVER (PARTITION BY s.offer_id ORDER BY s.snapshot_date DESC) AS rn
+                FROM price_snapshots s
+                JOIN offers o ON o.id = s.offer_id
+                WHERE s.snapshot_date >= date('now', ?)
+                  AND s.snapshot_date < date('now')
+                  AND ABS(s.list_price_fx - o.list_price_fx) > 0.005 * o.list_price_fx
+            ),
+            hist AS (
+                SELECT offer_id, MIN(list_price_fx) AS min_fx, MAX(list_price_fx) AS max_fx, COUNT(*) AS n
+                FROM price_snapshots
+                WHERE snapshot_date >= date('now', '-180 day')
+                GROUP BY offer_id
+            )
+            SELECT o.*, {WINE_SELECT_COLS},
+                   p.prev_fx, p.prev_krw, p.prev_date, h.min_fx, h.max_fx, h.n AS snapshots
+            FROM offers o
+            JOIN wines w ON w.id = o.wine_id
+            JOIN prev p ON p.offer_id = o.id AND p.rn = 1
+            LEFT JOIN hist h ON h.offer_id = o.id
+            WHERE o.in_stock = 1{store_sql}
+            """,
+            params,
+        ).fetchall()
+        items = []
+        for r in conn_rows:
+            cur = float(r["list_price_fx"] or 0)
+            prev = float(r["prev_fx"] or 0)
+            if cur <= 0 or prev <= 0:
+                continue
+            pct = (cur - prev) / prev * 100.0
+            if abs(pct) < min_pct:
+                continue
+            if direction == "down" and pct >= 0:
+                continue
+            if direction == "up" and pct <= 0:
+                continue
+            d = _format_offer_row(r)
+            d["change_pct"] = round(pct, 1)
+            d["prev_list_price_fx"] = prev
+            d["prev_landed_krw"] = r["prev_krw"]
+            d["prev_date"] = r["prev_date"]
+            d["change_krw"] = (r["landed_krw"] or 0) - (r["prev_krw"] or 0)
+            d["new_low"] = bool(r["min_fx"] is not None and cur <= float(r["min_fx"]) + 1e-6 and (r["snapshots"] or 0) >= 2)
+            items.append(d)
+        items.sort(key=lambda x: (x["change_pct"] if direction != "up" else -x["change_pct"]))
+        items = items[:limit]
+        # sparkline points (store currency) for the listed offers
+        if items:
+            ids = [i["id"] for i in items]
+            ph = ",".join("?" for _ in ids)
+            spark: dict[int, list[dict[str, Any]]] = {}
+            for s in conn.execute(
+                f"""SELECT offer_id, snapshot_date, list_price_fx FROM price_snapshots
+                    WHERE offer_id IN ({ph}) AND snapshot_date >= date('now', '-90 day')
+                    ORDER BY snapshot_date""",
+                ids,
+            ).fetchall():
+                spark.setdefault(s["offer_id"], []).append(
+                    {"date": s["snapshot_date"], "price": s["list_price_fx"]}
+                )
+            for i in items:
+                i["spark"] = spark.get(i["id"], [])
+    return {"days": days, "direction": direction, "total": len(items), "items": items}
 
 
 @app.post("/api/wines/{wine_id}/domestic-price")
@@ -767,6 +1021,12 @@ def update_wine_benchmark(wine_id: int, body: BenchmarkUpdateRequest) -> dict[st
 
     rescore_all_offers(fx_rates=rates, record_snapshot=False)
     return {"status": "updated", "wine_id": wine_id}
+
+
+@app.post("/api/enrich/backlog")
+async def trigger_enrichment_backlog(limit: int = Query(default=60, ge=1, le=300)) -> dict[str, Any]:
+    """Look up overseas prices now for wines that still lack one (also runs automatically)."""
+    return await run_enrichment_backlog(limit=limit)
 
 
 @app.post("/api/wines/{wine_id}/enrich")

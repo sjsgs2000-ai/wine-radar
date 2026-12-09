@@ -45,6 +45,9 @@ EXCLUSIVE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("barbera", ("barbera", "바르베라")),
     ("dolcetto", ("dolcetto", "돌체토")),
     ("langhe", ("langhe", "랑게")),
+    # appellation tiers that share words ("Côtes de Nuits-Villages" vs "Hautes-Côtes de Nuits")
+    ("hautes_cotes", ("hautes cotes", "hautes-cotes", "오뜨 꼬뜨", "오트 코트")),
+    ("villages", ("villages", "빌라쥬", "빌라지")),
 )
 
 

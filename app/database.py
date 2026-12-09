@@ -72,6 +72,8 @@ CREATE TABLE IF NOT EXISTS wines (
     domestic_price_url TEXT,
     domestic_updated_at TEXT,
     dotori_price_avg_krw INTEGER,
+    enrich_attempts INTEGER NOT NULL DEFAULT 0,
+    enrich_next_at TEXT,
     rp_score INTEGER,
     js_score INTEGER,
     ws_critic_score INTEGER,
@@ -251,6 +253,8 @@ WINE_MIGRATION_COLUMNS = [
     ("domestic_price_url", "TEXT"),
     ("domestic_updated_at", "TEXT"),
     ("dotori_price_avg_krw", "INTEGER"),
+    ("enrich_attempts", "INTEGER NOT NULL DEFAULT 0"),
+    ("enrich_next_at", "TEXT"),
 ]
 
 OFFER_MIGRATION_COLUMNS = [
