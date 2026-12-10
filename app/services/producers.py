@@ -110,6 +110,7 @@ PRODUCERS: list[tuple[str, tuple[str, ...], tuple[str | None, str | None, str | 
     ("Château Pavie", ("chateau pavie", "샤토 파비"), ("France", "Bordeaux", "Saint-Émilion")),
     ("Ornellaia", ("ornellaia", "오르넬라이아"), ("Italy", "Tuscany", None)),
     ("Fontodi", ("fontodi", "폰토디"), ("Italy", "Tuscany", "Chianti Classico")),
+    ("Yann Durieux", ("yann durieux", "recrue des sens", "얀 뒤리유"), BURG),
     ("Domaine Bruno Clair", ("bruno clair", "브루노 클레어", "브뤼노 클레르"), ("France", "Burgundy", "Marsannay / Fixin")),
     # ---- Burgundy
     ("Domaine de la Romanée-Conti", ("domaine de la romanee conti", "drc", "로마네 콩티"), ("France", "Burgundy", "Vosne-Romanée")),

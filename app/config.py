@@ -42,7 +42,7 @@ class StoreConfig:
     code: str
     name: str
     base_url: str
-    platform: str  # shopify | woocommerce | hiddenwine | cafe24 | imweb
+    platform: str  # shopify | woocommerce | hiddenwine | cafe24 | imweb | purpler
     origin_region: str  # JP | EU | HK_GLOBAL
     origin_label: str
     currency: str  # JPY | EUR | HKD | USD | KRW
@@ -184,5 +184,17 @@ STORES: dict[str, StoreConfig] = {
             ("White", "/88"),
             ("Sparkling", "/champagne"),
         ),
+    ),
+    "purpler": StoreConfig(
+        code="purpler",
+        vendor_is_producer=True,
+        name="퍼플러 (Purpler)",
+        base_url="https://www.purpler.co.kr",
+        platform="purpler",
+        origin_region="HK_GLOBAL",
+        origin_label="글로벌 구매대행",
+        currency="KRW",
+        pricing_mode="ddp",
+        notes="와인 구매대행 · 세금과 배송비 모두 포함된 원화가",
     ),
 }

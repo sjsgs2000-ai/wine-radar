@@ -182,7 +182,7 @@ TAXONOMY: list[CountryDef] = [
             ("Mosel Icons", "모젤 명산지", RIES, ("egon muller", "에곤 뮐러", "jj prum", "j j prum", "joh jos prum", "scharzhofberger", "bernkastel", "wehlener sonnenuhr", "graacher", "piesporter", "brauneberger")),
         ]),
         ("Rheingau", "라인가우", ("rheingau", "라인가우"), []),
-        ("Rheinhessen", "라인헤센", ("rheinhessen", "라인헤센", "weingut keller", "kp keller"), []),
+        ("Rheinhessen", "라인헤센", ("rheinhessen", "라인헤센", "weingut keller", "kp keller", "dalsheim", "dalsheimer", "westhofen", "westhofener", "nierstein", "niersteiner"), []),
         ("Pfalz", "팔츠", ("pfalz", "팔츠"), []),
         ("Nahe", "나헤", ("nahe", "나헤", "donnhoff"), []),
         ("Baden / Franken", "바덴 · 프랑켄", ("baden", "바덴", "franken", "프랑켄"), []),
