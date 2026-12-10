@@ -1413,4 +1413,13 @@ def serve_index() -> FileResponse:
     index_file = FRONTEND_DIR / "index.html"
     if not index_file.exists():
         raise HTTPException(status_code=404, detail="Frontend not built yet.")
-    return FileResponse(str(index_file))
+    # Always revalidate, so a browser never mixes a new page with an old cached script
+    return FileResponse(str(index_file), headers={"Cache-Control": "no-cache"})
+
+
+@app.middleware("http")
+async def no_stale_assets(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response

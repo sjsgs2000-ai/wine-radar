@@ -277,5 +277,117 @@
     return `<div class="heat-wrap"><table class="heat-table"><thead>${head}</thead><tbody>${rows}</tbody></table></div>`;
   }
 
-  window.WRCharts = { sparkline, lineChart, vintageBars, vintageHeatTable, SERIES, shortKrw };
+  /** Smooth path through points (Catmull-Rom → cubic Bézier), gaps start a new segment. */
+  function smoothPath(pts, yMin = -Infinity, yMax = Infinity) {
+    // Control points are clamped to the plot, so the curve (inside their hull) never leaves it
+    const cy = (v) => Math.max(yMin, Math.min(yMax, v));
+    let d = "";
+    let seg = [];
+    const flush = () => {
+      if (!seg.length) return;
+      d += `M${seg[0][0].toFixed(1)},${seg[0][1].toFixed(1)}`;
+      for (let i = 0; i < seg.length - 1; i++) {
+        const p0 = seg[i - 1] || seg[i];
+        const p1 = seg[i];
+        const p2 = seg[i + 1];
+        const p3 = seg[i + 2] || p2;
+        const c1x = p1[0] + (p2[0] - p0[0]) / 6;
+        const c1y = cy(p1[1] + (p2[1] - p0[1]) / 6);
+        const c2x = p2[0] - (p3[0] - p1[0]) / 6;
+        const c2y = cy(p2[1] - (p3[1] - p1[1]) / 6);
+        d += `C${c1x.toFixed(1)},${c1y.toFixed(1)} ${c2x.toFixed(1)},${c2y.toFixed(1)} ${p2[0].toFixed(1)},${p2[1].toFixed(1)}`;
+      }
+      seg = [];
+    };
+    pts.forEach((p) => (p ? seg.push(p) : flush()));
+    flush();
+    return d;
+  }
+
+  /**
+   * Regional vintage scores as lines, one per selected region, scrollable sideways.
+   * charts: [{key,label,points:[{vintage,score}]}] (already selected, colour order fixed by caller)
+   * focus: the highlighted vintage (dashed line); onFocus(year) on click.
+   */
+  function vintageLines(container, charts, { colors = SERIES, focus = null, onFocus = null, from = 1995, to = 2024 } = {}) {
+    container.innerHTML = "";
+    if (!charts.length) {
+      container.innerHTML = `<p class="muted small">위에서 비교할 산지를 하나 이상 고르세요.</p>`;
+      return;
+    }
+    const years = [];
+    for (let yv = from; yv <= to; yv++) years.push(yv);
+    const colW = 34;
+    const m = { top: 30, right: 22, bottom: 30, left: 36 };
+    const width = Math.max(container.clientWidth || 640, m.left + m.right + colW * (years.length - 1));
+    const height = 300;
+    const iw = width - m.left - m.right;
+    const ih = height - m.top - m.bottom;
+    const all = charts.flatMap((c) => c.points.filter((p) => p.vintage >= from && p.vintage <= to).map((p) => p.score));
+    const lo = Math.max(70, Math.floor((Math.min(...all) - 2) / 3) * 3);
+    const hi = 100;
+    const x = (yv) => m.left + ((yv - from) / (to - from)) * iw;
+    const y = (v) => m.top + ih - ((v - lo) / (hi - lo)) * ih;
+
+    const scroller = document.createElement("div");
+    scroller.className = "vl-scroll";
+    container.appendChild(scroller);
+    const svg = el("svg", { width, height, viewBox: `0 0 ${width} ${height}`, class: "vintage-lines", role: "img", "aria-label": "산지별 빈티지 점수 비교" }, scroller);
+    for (let v = lo; v <= hi; v += 3) {
+      const yy = y(Math.min(v, hi));
+      el("line", { x1: m.left, x2: m.left + iw, y1: yy, y2: yy, class: "grid" }, svg);
+      const tx = el("text", { x: m.left - 8, y: yy + 4, class: "axis", "text-anchor": "end" }, svg);
+      tx.textContent = Math.min(v, hi);
+    }
+    years.forEach((yv) => {
+      const tx = el("text", { x: x(yv), y: height - 8, class: yv === focus ? "axis axis-strong" : "axis", "text-anchor": "middle" }, svg);
+      tx.textContent = yv % 5 === 0 || yv === focus ? yv : `'${String(yv).slice(2)}`;
+    });
+    if (focus) {
+      el("line", { x1: x(focus), x2: x(focus), y1: m.top - 6, y2: m.top + ih, class: "vl-focus" }, svg);
+      const ft = el("text", { x: x(focus), y: m.top - 9, class: "vl-focus-label", "text-anchor": "middle" }, svg);
+      ft.textContent = `${focus} VINTAGE`;
+    }
+    charts.forEach((c, i) => {
+      const color = colors[i % colors.length];
+      const by = Object.fromEntries(c.points.map((p) => [p.vintage, p.score]));
+      const pts = years.map((yv) => (by[yv] ? [x(yv), y(by[yv])] : null));
+      el("path", { d: smoothPath(pts, m.top, m.top + ih), fill: "none", stroke: color, "stroke-width": 2.2, "stroke-linecap": "round" }, svg);
+      years.forEach((yv) => {
+        if (!by[yv]) return;
+        const isF = yv === focus;
+        el("circle", { cx: x(yv), cy: y(by[yv]), r: isF ? 5 : 3.2, fill: "#fff", stroke: color, "stroke-width": isF ? 2.5 : 1.8 }, svg);
+      });
+    });
+
+    // hover tooltip + click to focus a vintage
+    const tip = document.createElement("div");
+    tip.className = "chart-tip hidden";
+    scroller.style.position = "relative";
+    scroller.appendChild(tip);
+    years.forEach((yv) => {
+      const hitR = el("rect", { x: x(yv) - colW / 2, y: m.top - 10, width: colW, height: ih + 34, fill: "transparent", class: "vl-hit" }, svg);
+      hitR.addEventListener("mouseenter", () => {
+        const rows = charts
+          .map((c, i) => {
+            const p = c.points.find((pp) => pp.vintage === yv);
+            return p ? `<div><i style="background:${colors[i % colors.length]}"></i>${escH(c.label)} <b>${p.score}</b></div>` : "";
+          })
+          .join("");
+        tip.innerHTML = `<div class="tip-date">${yv} 빈티지</div>${rows}`;
+        tip.classList.remove("hidden");
+        tip.style.left = `${Math.max(4, Math.min(x(yv) + 14, width - tip.offsetWidth - 4))}px`;
+        tip.style.top = `${m.top}px`;
+      });
+      hitR.addEventListener("mouseleave", () => tip.classList.add("hidden"));
+      if (onFocus) hitR.addEventListener("click", () => onFocus(yv));
+    });
+    // start scrolled to the focused (or latest) vintage
+    requestAnimationFrame(() => {
+      const target = x(focus || to) - scroller.clientWidth * 0.7;
+      scroller.scrollLeft = Math.max(0, target);
+    });
+  }
+
+  window.WRCharts = { sparkline, lineChart, vintageBars, vintageHeatTable, vintageLines, seqColor, SERIES, shortKrw };
 })();
