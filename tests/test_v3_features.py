@@ -111,9 +111,10 @@ def test_cuvee_compatibility_and_vivino_all_vintage_median():
         {"vintage": {"year": 2023}, "price": {"amount": 82.0, "unit_amount": 0, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}}},
         {"vintage": {"year": 2024}, "price": {"amount": 79.99, "unit_amount": 0, "currency": {"code": "USD"}, "bottle_type": {"volume_ml": 750}}},
     ]
-    med_usd, basis = _compute_robust_all_vintage_usd(vintages, target_vintage=2022, fx_rates=fx)
-    assert med_usd == 82.0
-    assert "전빈티지 중앙값" in basis
+    med_usd, basis, conf = _compute_robust_all_vintage_usd(vintages, target_vintage=2022, fx_rates=fx)
+    # exact 2022 quote agrees with its neighbours (2023, 2024) -> used as-is, high confidence
+    assert med_usd == 85.0 and conf == "high"
+    assert "2022 빈티지 시세" in basis
 
     # Wine21 tasting-only parser must NEVER populate domestic price fields
     sample_html = """

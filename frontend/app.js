@@ -84,6 +84,12 @@ function initTabs() {
         loadAlertSettings();
       } else if (target === "stores") {
         loadRuns();
+      } else if (target === "changes") {
+        loadChanges();
+      } else if (target === "vintages") {
+        loadVintageHeat();
+      } else if (target === "domestic") {
+        $("#dom-search-q")?.focus();
       }
     });
   });
@@ -100,7 +106,7 @@ async function loadSummary() {
   $("#kpi-recommended").textContent = `${k.recommended_count.toLocaleString()}병`;
   $("#kpi-s-grade").textContent = `S등급 강력추천 ${k.s_grade_count.toLocaleString()}병`;
   $("#kpi-compared").textContent = `해외 ${k.benchmarked_count} · 국내 ${k.domestic_matched_count}`;
-  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `평균 해외가 대비 ${k.avg_ws_ratio}배` : "비비노 마켓 보정 해외가 기준";
+  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `해외가 대비 중앙값 ${k.avg_ws_ratio}배` : "비비노 마켓 보정 해외가 기준";
   $("#kpi-vintage").textContent = `${k.great_vintage_count.toLocaleString()}병`;
 
   const fx = data.fx_rates || {};
@@ -126,6 +132,12 @@ async function loadSummary() {
       .map((s) => `<option value="${esc(s.code)}">${esc(s.name)} (${s.in_stock_offers}병)</option>`)
       .join("");
   storeSel.value = curVal;
+  const chgSel = $("#chg-store");
+  if (chgSel) {
+    const cv = chgSel.value;
+    chgSel.innerHTML = `<option value="">전체 직구몰</option>` + data.stores.map((s) => `<option value="${esc(s.code)}">${esc(s.name)}</option>`).join("");
+    chgSel.value = cv;
+  }
 
   renderStoresGrid(data.stores);
 }
@@ -233,102 +245,70 @@ function renderVintageBadge(item) {
   return `<span class="sig-badge sig-vintage-good">${item.vintage} 빈티지</span>`;
 }
 
+function bottleHtml(item, cls = "card-bottle") {
+  const name = esc(item.korean_name || item.canonical_name || "");
+  return `<div class="${cls}">
+    ${
+      item.image_url
+        ? `<img src="${esc(item.image_url)}" alt="${name}" loading="lazy" onerror="this.remove()" />`
+        : ""
+    }
+    <svg class="bottle-outline" viewBox="0 0 40 120" aria-hidden="true"><path d="M16 4h8v26c0 6 8 10 8 22v60c0 2-2 4-4 4H12c-2 0-4-2-4-4V52c0-12 8-16 8-22z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 2"/></svg>
+  </div>`;
+}
+
+function priceCompareLine(item) {
+  // One honest line: verified overseas ratio, else domestic comparison, else "looking up"
+  if (item.benchmark_krw && item.ws_ratio) {
+    const good = item.ws_ratio <= 1.25;
+    return `<span class="cmp ${good ? "cmp-good" : ""}" title="${esc(item.vivino_price_basis || "해외 평균가")} ${fmtKrw(item.benchmark_krw)}">해외 평균가 대비 <b>${item.ws_ratio.toFixed(2)}배</b></span>`;
+  }
+  if (item.domestic_street_krw && item.savings_vs_domestic_krw != null) {
+    const save = item.savings_vs_domestic_krw;
+    return `<span class="cmp ${save > 0 ? "cmp-good" : ""}">국내가 대비 <b>${save >= 0 ? "▼ " + fmtShortKrw(save) : "▲ " + fmtShortKrw(-save)}</b></span>`;
+  }
+  return `<span class="cmp cmp-wait">해외가 확인 중</span>`;
+}
+
 function renderWineCard(item) {
-  const domRef = item.domestic_street_krw;
-  const domSave = item.savings_vs_domestic_krw;
-  const domMin = item.domestic_price_min_krw;
-  const domCnt = item.domestic_price_count;
-  const domHtml = domRef
-    ? `<div class="pc-col">
-         <span class="pc-label">${esc(item.domestic_price_source || "도토리 국내 실구매가")}</span>
-         <span class="pc-val">${fmtShortKrw(domRef)}${domMin && domMin < domRef ? ` <small style="font-weight:500;color:var(--text-muted)">(최저 ${fmtShortKrw(domMin)})</small>` : ""}</span>
-         <span class="pc-sub ${domSave > 0 ? "pc-save" : "pc-warn"}">
-           ${domSave > 0 ? `▼ 국내대비 ${fmtShortKrw(domSave)} 절약` : domSave < 0 ? `▲ 국내가 ${fmtShortKrw(Math.abs(domSave))} 더 저렴` : "국내가 동일"}
-         </span>
-       </div>`
-    : `<div class="pc-col">
-         <span class="pc-label">국내가 비교</span>
-         <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">비교 데이터 없음</span>
-         <span class="pc-sub">상세에서 어쏨·도토리 가격 입력</span>
-       </div>`;
-
-  const ovHtml = item.benchmark_krw
-    ? `<div class="pc-col">
-         <span class="pc-label">${esc(item.vivino_price_basis || "비비노 전빈티지 중앙값")}</span>
-         <span class="pc-val">${fmtShortKrw(item.benchmark_krw)}</span>
-         <span class="pc-sub ${item.ws_ratio <= 1.25 ? "pc-save" : ""}">
-           ${item.vivino_price_usd ? `$${Math.round(item.vivino_price_usd)} · ` : ""}${item.ws_ratio ? item.ws_ratio.toFixed(2) + "배" : ""}
-         </span>
-       </div>`
-    : `<div class="pc-col">
-         <span class="pc-label">비비노 해외평균가</span>
-         <span class="pc-val" style="color:var(--text-muted);font-size:12.5px">매칭 대기</span>
-         <span class="pc-sub">상세에서 즉시조회</span>
-       </div>`;
-
-  const aromas = (item.aroma_tags || []).slice(0, 3);
-  const regionLabel = item.geo_path_label || "산지 미확인";
+  const title = item.korean_name || item.canonical_name;
+  const sub = item.english_name && item.english_name !== title ? item.english_name : "";
+  const flags = [];
+  if (!item.in_stock) flags.push(`<span class="flag flag-soldout">품절</span>`);
+  if (item.discount_pct >= 5) flags.push(`<span class="flag flag-sale">-${Math.round(item.discount_pct)}%</span>`);
+  if (item.is_group_buy) flags.push(`<span class="flag">공구</span>`);
+  const vol = item.volume_ml && item.volume_ml !== 750 ? `${item.volume_ml}ml` : "750ml";
+  const provisional = !item.price_verified;
 
   return `
-    <article class="wine-card ${item.in_stock ? "" : "sold-out"}" data-offer-id="${item.id}">
-      <div class="card-main">
-        <div class="bottle-thumb">
-          ${
-            item.image_url
-              ? `<img src="${esc(item.image_url)}" alt="${esc(item.canonical_name)}" loading="lazy" onerror="this.style.display='none';this.nextElementSibling.style.display='block';" /><span class="bottle-fallback" style="display:none">🍷</span>`
-              : `<span class="bottle-fallback">🍷</span>`
-          }
-          <span class="card-grade-pin grade-${esc(item.buy_grade)}">${esc(item.buy_grade)}</span>
-        </div>
-
-        <div class="card-info">
-          <div class="card-meta-top">
-            <span class="store-tag ${item.is_instant_buy ? "instant" : ""}">
-              ${item.is_instant_buy ? "⚡ " : ""}${esc(item.store_name)} · ${esc(item.origin_label)}
-            </span>
-            <span class="score-pill">${Number(item.buy_score).toFixed(1)}점</span>
-          </div>
-
-          <h3 class="wine-title-kr">${esc(item.korean_name || item.canonical_name)}</h3>
-          ${item.english_name && item.english_name !== (item.korean_name || item.canonical_name) ? `<div class="wine-title-en">${esc(item.english_name)}</div>` : ""}
-
-          <div class="region-line">
-            <span>📍 ${esc(regionLabel)}</span>
-            ${item.producer ? `<span>· ${esc(item.producer)}</span>` : ""}
-          </div>
-          ${item.grapes ? `<div class="grape-line">품종: ${esc(item.grapes)}</div>` : ""}
-        </div>
+    <article class="wine-card v4 ${item.in_stock ? "" : "sold-out"}" data-offer-id="${item.id}">
+      <div class="card-media">
+        ${bottleHtml(item)}
+        <div class="card-flags">${flags.join("")}</div>
+        <span class="card-grade grade-${esc(item.buy_grade)}" title="추천 등급">${esc(item.buy_grade)}</span>
+        <button class="wish-btn ${item.is_wishlisted ? "wish-on" : ""}" data-wish="${item.id}" title="관심와인 저장" onclick="event.stopPropagation()">${item.is_wishlisted ? "♥" : "♡"}</button>
       </div>
-
-      <div class="signal-strip">
-        ${!item.in_stock ? `<span class="sig-badge sig-soldout">품절</span>` : ""}
-        ${renderVintageBadge(item)}
-        ${item.vivino_rating ? `<span class="sig-badge sig-vivino">★ ${Number(item.vivino_rating).toFixed(1)}${item.vivino_ratings_count ? ` (${item.vivino_ratings_count.toLocaleString()})` : ""}</span>` : ""}
-        ${item.discount_pct >= 5 ? `<span class="sig-badge sig-sale">-${Math.round(item.discount_pct)}% 세일</span>` : ""}
-        ${item.rp_score ? `<span class="sig-badge sig-vintage-good">RP ${item.rp_score}</span>` : ""}
-        ${item.js_score ? `<span class="sig-badge sig-vintage-good">JS ${item.js_score}</span>` : ""}
+      <div class="card-body">
+        <div class="card-store">${item.is_instant_buy ? "⚡ " : ""}${esc(item.store_name)} <span>· ${esc(item.origin_label)}</span></div>
+        <h3 class="card-title">${esc(title)}</h3>
+        ${sub ? `<div class="card-sub">${esc(sub)}</div>` : ""}
+        <div class="chip-row">
+          <span class="chip chip-vintage">${item.is_nv ? "NV" : item.vintage || "빈티지 미확인"}</span>
+          <span class="chip">${vol}</span>
+          ${item.vintage_score ? `<span class="chip chip-vs" title="${esc(item.vintage_note || "")}">빈티지 ${item.vintage_score}점</span>` : ""}
+          ${item.vivino_rating ? `<span class="chip chip-viv">★ ${Number(item.vivino_rating).toFixed(1)}</span>` : ""}
+        </div>
+        <div class="card-geo">${esc(item.geo_path_label || "산지 미확인")}${item.producer ? ` · ${esc(item.producer)}` : ""}</div>
+        <div class="card-price-row">
+          <strong class="card-price">${fmtKrw(item.landed_krw)}</strong>
+          <span class="card-score ${provisional ? "provisional" : ""}" title="${provisional ? "해외 평균가 확인 전 잠정 점수" : "추천 점수 (100점)"}">${Number(item.buy_score).toFixed(1)}점${provisional ? " · 잠정" : ""}</span>
+        </div>
+        <div class="card-price-sub">${esc(item.currency)} ${Number(item.list_price_fx).toLocaleString()} · ${item.pricing_mode === "ddp" ? "배송·세금 포함" : "세금 별도"}</div>
+        <div class="card-cmp">${priceCompareLine(item)}</div>
       </div>
-
-      <div class="price-compare-box">
-        <div class="pc-col">
-          <span class="pc-label">직구 실구매가 (배송·세금포함)</span>
-          <span class="pc-val main-krw">${fmtKrw(item.landed_krw)}</span>
-          <span class="pc-sub">${esc(item.currency)} ${Number(item.list_price_fx).toLocaleString()} · ${item.pricing_mode === "ddp" ? "DDP" : "세금별도"}</span>
-        </div>
-        ${domHtml}
-        ${ovHtml}
-      </div>
-
-      <div class="card-footer-strip">
-        <div class="mini-aromas">
-          ${aromas.map((a) => `<span class="aroma-chip">${esc(a)}</span>`).join("")}
-        </div>
-        <div class="card-actions" onclick="event.stopPropagation()">
-          <button class="icon-btn ${item.is_wishlisted ? "wish-on" : ""}" data-wish="${item.id}" title="관심와인 저장">
-            ${item.is_wishlisted ? "★" : "☆"}
-          </button>
-          <a class="icon-btn" href="${esc(item.url)}" target="_blank" rel="noopener">구매처 ↗</a>
-        </div>
+      <div class="card-buttons" onclick="event.stopPropagation()">
+        <button class="btn-ghost" data-open="${item.id}">가격 비교</button>
+        <a class="btn-solid" href="${esc(item.url)}" target="_blank" rel="noopener">구매하기</a>
       </div>
     </article>
   `;
@@ -355,9 +335,212 @@ async function loadRecommendations() {
     grid.querySelectorAll("[data-wish]").forEach((btn) => {
       btn.addEventListener("click", () => toggleWishlist(Number(btn.dataset.wish), btn));
     });
+    grid.querySelectorAll("[data-open]").forEach((btn) => {
+      btn.addEventListener("click", () => openWineModal(Number(btn.dataset.open)));
+    });
   }
 
   renderPagination();
+}
+
+/* ---------- Price changes (strip on the deals tab + full tab) ---------- */
+const changesState = { direction: "down", days: 7, store: "" };
+
+function changeBadge(item) {
+  const down = item.change_pct < 0;
+  return `<span class="chg ${down ? "chg-down" : "chg-up"}">${down ? "▼" : "▲"} ${Math.abs(item.change_pct).toFixed(1)}%</span>`;
+}
+
+function renderStripCard(item) {
+  return `<article class="strip-card" data-offer-id="${item.id}">
+    ${bottleHtml(item, "strip-bottle")}
+    <div class="strip-flags">${item.new_low ? `<span class="flag flag-low">🏆 최저가</span>` : ""}${changeBadge(item)}</div>
+    <div class="card-store">${esc(item.store_name)}</div>
+    <div class="strip-title">${esc(item.korean_name || item.canonical_name)}</div>
+    <div class="chip-row"><span class="chip chip-vintage">${item.is_nv ? "NV" : item.vintage || "미확인"}</span></div>
+    <div class="strip-price"><s>${fmtKrw(item.prev_landed_krw)}</s><strong>${fmtKrw(item.landed_krw)}</strong></div>
+  </article>`;
+}
+
+async function loadDealStrip() {
+  try {
+    const data = await api(`/api/price-changes?days=7&direction=down&min_pct=3&limit=12`);
+    const strip = $("#deal-strip");
+    if (!data.items.length) {
+      strip.classList.add("hidden");
+      return;
+    }
+    // new lows first, then the biggest cuts
+    data.items.sort((a, b) => Number(b.new_low) - Number(a.new_low) || a.change_pct - b.change_pct);
+    $("#deal-strip-row").innerHTML = data.items.map(renderStripCard).join("");
+    $$("#deal-strip-row .strip-card").forEach((c) => c.addEventListener("click", () => openWineModal(Number(c.dataset.offerId))));
+    strip.classList.remove("hidden");
+  } catch (err) {
+    console.warn("deal strip", err);
+  }
+}
+
+async function loadBacklogNote() {
+  try {
+    const h = await api("/api/health");
+    const b = h.enrichment_backlog || {};
+    const el = $("#backlog-note");
+    if (b.never > 0) {
+      el.innerHTML = `🔎 해외 평균가(비비노) 조회 중: <b>${b.never.toLocaleString()}병</b> 남음 · 몇 분마다 자동으로 이어서 조회합니다. 조회 전 와인의 점수는 <b>잠정</b>으로 표시되며, 국내가만 있는 와인이 해외가가 확인된 와인보다 높게 나오지 않도록 맞춰 두었습니다.`;
+      el.classList.remove("hidden");
+    } else {
+      el.classList.add("hidden");
+    }
+  } catch (err) {
+    /* ignore */
+  }
+}
+
+async function loadChanges() {
+  const qs = new URLSearchParams({ days: changesState.days, direction: changesState.direction, limit: 120 });
+  if (changesState.store) qs.set("store", changesState.store);
+  const list = $("#changes-list");
+  list.innerHTML = `<div class="empty-state">불러오는 중…</div>`;
+  const data = await api(`/api/price-changes?${qs}`);
+  if (!data.items.length) {
+    list.innerHTML = `<div class="empty-state">이 기간에 바뀐 가격이 없습니다. 가격 이력은 매일 수집할 때마다 쌓이므로, 설치 직후에는 며칠 지나야 보입니다.</div>`;
+    return;
+  }
+  list.innerHTML = `<table class="changes-table">
+    <thead><tr><th>와인</th><th>직구몰</th><th class="num">이전</th><th class="num">현재</th><th class="num">변동</th><th>최근 90일 (현지 통화)</th></tr></thead>
+    <tbody>${data.items
+      .map(
+        (i) => `<tr data-offer-id="${i.id}">
+          <td><div class="ct-title">${i.new_low ? "🏆 " : ""}${esc(i.korean_name || i.canonical_name)}</div>
+              <div class="ct-sub">${i.is_nv ? "NV" : i.vintage || ""} · ${esc(i.geo_path_label || "산지 미확인")}</div></td>
+          <td>${esc(i.store_name)}</td>
+          <td class="num muted"><div>${fmtKrw(i.prev_landed_krw)}</div><div class="ct-sub">${esc(i.currency)} ${Number(i.prev_list_price_fx).toLocaleString()} · ${esc((i.prev_date || "").slice(5))}</div></td>
+          <td class="num"><strong>${fmtKrw(i.landed_krw)}</strong><div class="ct-sub">${esc(i.currency)} ${Number(i.list_price_fx).toLocaleString()}</div></td>
+          <td class="num">${changeBadge(i)}<div class="ct-sub">${i.change_krw > 0 ? "+" : ""}${fmtShortKrw(i.change_krw)}</div></td>
+          <td class="spark-cell ${i.change_pct < 0 ? "down" : "up"}">${WRCharts.sparkline(i.spark)}</td>
+        </tr>`
+      )
+      .join("")}</tbody></table>`;
+  $$("#changes-list tr[data-offer-id]").forEach((r) => r.addEventListener("click", () => openWineModal(Number(r.dataset.offerId))));
+}
+
+function initChangesControls() {
+  const seg = (id, key) =>
+    $$(`#${id} button`).forEach((b) =>
+      b.addEventListener("click", () => {
+        $$(`#${id} button`).forEach((x) => x.classList.toggle("on", x === b));
+        changesState[key] = b.dataset.v;
+        loadChanges();
+      })
+    );
+  seg("chg-direction", "direction");
+  seg("chg-days", "days");
+  $("#chg-store").addEventListener("change", (e) => {
+    changesState.store = e.target.value;
+    loadChanges();
+  });
+  $("#btn-strip-all").addEventListener("click", () => $('.nav-tab[data-tab="changes"]').click());
+}
+
+let vintageChartsCache = null;
+const CONF_LABEL = { high: "높음", medium: "보통", low: "낮음", single: "보통" };
+const DOM_SOURCE_LABEL = { vinobot: "비노봇", dailyshot: "데일리샷", dotori: "도토리와인" };
+
+function renderDomesticMarket(d) {
+  const rows = (d.domestic_market || []).map((m) => ({
+    src: DOM_SOURCE_LABEL[m.source] || m.source,
+    title: m.title,
+    vintage: m.vintage,
+    price: m.price_krw,
+    url: m.url,
+  }));
+  if (d.dotori_wine_id && d.domestic_price_min_krw) {
+    const span = d.domestic_price_max_krw && d.domestic_price_max_krw !== d.domestic_price_min_krw
+      ? ` · ${fmtKrw(d.domestic_price_min_krw)}~${fmtKrw(d.domestic_price_max_krw)}` : "";
+    rows.unshift({ src: "도토리와인", title: `실구매가 ${d.domestic_price_count || 0}건${span}`, vintage: null, price: d.domestic_price_min_krw, url: d.domestic_price_url });
+  }
+  if (!rows.length) {
+    return `<p class="small muted">자동으로 찾은 국내 판매가가 없습니다. 위의 데일리샷·비노봇·도토리와인 버튼이나 <strong>국내가 검색</strong> 탭에서 직접 찾아볼 수 있습니다.</p>`;
+  }
+  const lo = d.domestic_ref_min_krw, hi = d.domestic_ref_max_krw;
+  const span = lo && hi && hi !== lo ? `${fmtKrw(lo)} ~ ${fmtKrw(hi)}` : fmtKrw(lo);
+  const range = lo ? `<p class="small" style="margin:0 0 6px">국내가 ${hi && hi !== lo ? "범위" : ""} <strong>${span}</strong> · 비교 기준 ${fmtKrw(d.domestic_street_krw)} (${esc(d.domestic_price_source || "")})</p>` : "";
+  return `${range}<table class="simple-table dom-market"><thead><tr><th>출처</th><th>상품</th><th>빈티지</th><th class="num">가격</th></tr></thead><tbody>
+    ${rows
+      .map(
+        (r) => `<tr><td>${esc(r.src)}</td><td>${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)} ↗</a>` : esc(r.title)}</td><td>${r.vintage || "-"}</td><td class="num"><strong>${fmtKrw(r.price)}</strong></td></tr>`
+      )
+      .join("")}
+  </tbody></table>`;
+}
+
+function domSearchTable(title, items, note) {
+  if (!items.length) return `<div class="dom-col"><h4>${esc(title)}</h4><p class="small muted">결과 없음</p></div>`;
+  return `<div class="dom-col"><h4>${esc(title)} <span class="muted small">${items.length}건</span></h4>
+    ${note ? `<p class="small muted" style="margin:0 0 6px">${esc(note)}</p>` : ""}
+    <table class="simple-table"><tbody>
+    ${items
+      .map(
+        (it) => `<tr><td><a href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.title || it.eng_name || "")}</a>${it.eng_name && it.title ? `<div class="muted small">${esc(it.eng_name)}</div>` : ""}${it.price_min_krw ? `<div class="muted small">${fmtKrw(it.price_min_krw)} ~ ${fmtKrw(it.price_max_krw)} · ${it.count}건</div>` : ""}</td><td class="num"><strong>${fmtKrw(it.price_krw)}</strong></td></tr>`
+      )
+      .join("")}
+    </tbody></table></div>`;
+}
+
+function initDomesticSearch() {
+  const form = $("#dom-search-form");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = $("#dom-search-q").value.trim();
+    if (q.length < 2) return;
+    const box = $("#dom-search-results");
+    box.innerHTML = `<div class="empty-state">국내 판매처에서 찾는 중…</div>`;
+    const enc = encodeURIComponent(q);
+    $("#dom-search-links").innerHTML = [
+      ["데일리샷", `https://dailyshot.co/m/search/result?q=${enc}`],
+      ["비노봇", `https://vino-bot.com/?s=${enc}`],
+      ["도토리와인", `https://idataground.com/search?q=${enc}`],
+      ["어쏨가이드", `https://asommguide.shop/search-results?q=${enc}`],
+      ["와인나라", `https://www.winenara.com/shop/product/product_lists?sh_keyword=${enc}`],
+      ["네이버", `https://search.naver.com/search.naver?query=${encodeURIComponent(q + " 와인 가격")}`],
+    ]
+      .map(([n, u]) => `<a class="btn btn-subtle" href="${esc(u)}" target="_blank" rel="noopener">${esc(n)}에서 보기 ↗</a>`)
+      .join("");
+    try {
+      const d = await api(`/api/domestic-search?q=${enc}`);
+      box.innerHTML =
+        domSearchTable("도토리와인 실구매가", d.dotori, "사용자가 마트·샵에서 산 가격의 평균") +
+        domSearchTable("비노봇 매장가", d.vinobot, "매장에서 확인된 최저가 (주 1회 갱신)") +
+        domSearchTable("데일리샷 판매가", d.dailyshot, "스마트오더 픽업가 (해외직구 상품 제외)");
+    } catch (err) {
+      box.innerHTML = `<div class="empty-state">검색 실패: ${esc(err.message)}</div>`;
+    }
+  });
+}
+
+async function loadVintageHeat() {
+  if (!vintageChartsCache) vintageChartsCache = (await api("/api/vintage-charts")).charts;
+  $("#vintage-heat").innerHTML = WRCharts.vintageHeatTable(vintageChartsCache, { from: 1995, to: 2024 });
+}
+
+/* ---------- Modal charts ---------- */
+function renderModalCharts(d) {
+  // price history: one series per store listing of this wine
+  const hist = (d.wine_price_history || []).map((s) => ({
+    name: s.store_name,
+    points: s.points.map((p) => ({ date: p.date, value: p.landed_krw })),
+  }));
+  const box = $("#modal-price-chart");
+  if (box) WRCharts.lineChart(box, hist, { valueLabel: "실구매가" });
+
+  const vc = d.vintage_compare || {};
+  const onSale = {};
+  (vc.vintages || []).forEach((v) => {
+    if (v.vintage && v.in_stock) onSale[v.vintage] = `${fmtShortKrw(v.landed_krw)} · ${v.store_name}`;
+  });
+  const vbox = $("#modal-vintage-chart");
+  if (vbox) WRCharts.vintageBars(vbox, vc.chart, { current: d.vintage, onSale });
 }
 
 function renderPagination() {
@@ -390,12 +573,12 @@ async function toggleWishlist(offerId, btnEl) {
   if (isOn) {
     await api(`/api/wishlist/${offerId}`, { method: "DELETE" });
     btnEl.classList.remove("wish-on");
-    btnEl.textContent = "☆";
+    btnEl.textContent = btnEl.classList.contains("wish-btn") ? "♡" : "☆";
     showToast("관심와인에서 해제했습니다.");
   } else {
     await api(`/api/wishlist/${offerId}`, { method: "POST", body: JSON.stringify({}) });
     btnEl.classList.add("wish-on");
-    btnEl.textContent = "★";
+    btnEl.textContent = btnEl.classList.contains("wish-btn") ? "♥" : "★";
     showToast("관심와인에 저장했습니다. (가격 인하·목표가 알림 대상)");
   }
 }
@@ -453,16 +636,18 @@ async function openWineModal(offerId) {
               ${
                 d.savings_vs_domestic_krw > 0
                   ? `국내 평균 대비 ${fmtKrw(d.savings_vs_domestic_krw)} 절약`
-                  : d.domestic_price_min_krw
-                  ? `국내 최저 ${fmtKrw(d.domestic_price_min_krw)} ~ 최고 ${fmtKrw(d.domestic_price_max_krw || d.domestic_street_krw)}`
-                  : "아래에서 도토리·어쏨 실구매가 제보"
+                  : d.domestic_ref_min_krw
+                  ? (d.domestic_ref_max_krw && d.domestic_ref_max_krw !== d.domestic_ref_min_krw
+                    ? `국내 ${fmtKrw(d.domestic_ref_min_krw)} ~ ${fmtKrw(d.domestic_ref_max_krw)}`
+                    : `국내 판매가 ${fmtKrw(d.domestic_ref_min_krw)}`)
+                  : "아래에서 국내가 검색·제보"
               }
             </span>
           </div>
           <div class="pc-col">
             <span class="pc-label">${esc(d.vivino_price_basis || "비비노 전빈티지 중앙값")}</span>
             <span class="pc-val">${d.benchmark_krw ? fmtKrw(d.benchmark_krw) : "미매칭"}</span>
-            <span class="pc-sub">${d.vivino_price_usd ? `$${d.vivino_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}</span>
+            <span class="pc-sub">${d.vivino_price_usd ? `$${d.vivino_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}${d.price_confidence ? ` · 신뢰도 ${CONF_LABEL[d.price_confidence] || d.price_confidence}` : ""}</span>
           </div>
         </div>
 
@@ -472,7 +657,10 @@ async function openWineModal(offerId) {
           <a class="btn btn-subtle" href="${esc(d.vivino_search_url)}" target="_blank" rel="noopener">비비노 ↗</a>
           <a class="btn btn-subtle" href="${esc(d.winesearcher_url)}" target="_blank" rel="noopener">와인서처(해외) ↗</a>
           <a class="btn btn-subtle" href="${esc(domLinks.dotori_url || "#")}" target="_blank" rel="noopener">도토리와인 ↗</a>
-          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드에서 검색 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.dailyshot_url || "https://dailyshot.co/")}" target="_blank" rel="noopener">데일리샷 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.vinobot_url || "https://vino-bot.com/")}" target="_blank" rel="noopener">비노봇 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.naver_url || "https://search.naver.com/")}" target="_blank" rel="noopener">네이버 ↗</a>
         </div>
       </div>
     </div>
@@ -487,6 +675,51 @@ async function openWineModal(offerId) {
         <div class="sb-box"><span>세일·평론가·최저 (10)</span><strong>${sb.critic_deal_score ?? "-"}</strong></div>
       </div>
       <p class="small muted" style="margin:8px 0 0">${esc(d.recommendation_reason || "")}</p>
+      ${d.price_verified ? "" : `<p class="small provisional-note">잠정 점수: 아직 해외 평균가가 없어 가격 점수를 중립(국내가가 있으면 그 기준으로 일부만)으로 매겼습니다. 위의 "비비노·도토리 실시간 조회"를 누르거나 잠시 뒤 자동 조회가 끝나면 확정됩니다.</p>`}
+    </div>
+
+    <!-- Price history -->
+    <div class="modal-section">
+      <h4>실구매가 추이 (직구몰별, 배송·세금 포함)</h4>
+      <div id="modal-price-chart" class="chart-box"></div>
+      ${
+        (d.wine_price_history || []).some((s) => s.points.length)
+          ? `<details class="chart-table"><summary>표로 보기</summary>
+              <table class="simple-table"><thead><tr><th>날짜</th><th>직구몰</th><th>현지가</th><th>실구매가</th></tr></thead><tbody>
+              ${(d.wine_price_history || [])
+                .flatMap((s) => s.points.map((p) => ({ ...p, store: s.store_name, cur: s.currency })))
+                .sort((a, b) => (a.date < b.date ? 1 : -1))
+                .slice(0, 60)
+                .map((p) => `<tr><td>${esc(p.date)}</td><td>${esc(p.store)}</td><td>${esc(p.cur)} ${Number(p.list_price_fx).toLocaleString()}</td><td>${fmtKrw(p.landed_krw)}</td></tr>`)
+                .join("")}
+              </tbody></table></details>`
+          : ""
+      }
+    </div>
+
+    <!-- Vintage comparison -->
+    <div class="modal-section">
+      <h4>빈티지 비교 ${d.vintage_compare?.chart ? `· ${esc(d.vintage_compare.chart.label)}` : ""}</h4>
+      <p class="small muted" style="margin:0 0 6px">막대는 산지 빈티지 점수(진할수록 좋은 해), 테두리 막대가 이 와인의 빈티지, 아래 점(●)은 지금 판매 중인 다른 빈티지입니다.</p>
+      <div id="modal-vintage-chart" class="chart-box"></div>
+      ${
+        (d.vintage_compare?.vintages || []).length > 1
+          ? `<table class="simple-table vintage-table"><thead><tr><th>빈티지</th><th>차트</th><th>비비노</th><th>최저 실구매가</th><th>직구몰</th><th></th></tr></thead><tbody>
+              ${d.vintage_compare.vintages
+                .map(
+                  (v) => `<tr class="${v.vintage === d.vintage ? "is-current" : ""}">
+                    <td><strong>${v.is_nv ? "NV" : v.vintage || "-"}</strong>${v.vintage === d.vintage ? " (이 와인)" : ""}</td>
+                    <td>${v.vintage_score ? `${v.vintage_score}점 ${esc(v.vintage_grade || "")}` : "-"}</td>
+                    <td>${v.vivino_rating ? `★ ${Number(v.vivino_rating).toFixed(1)}` : "-"}</td>
+                    <td><strong>${fmtKrw(v.landed_krw)}</strong>${v.in_stock ? "" : " <span class=\"muted\">(품절)</span>"}</td>
+                    <td>${esc(v.store_name)}${v.offers_count > 1 ? ` 외 ${v.offers_count - 1}곳` : ""}</td>
+                    <td>${v.offer_id !== d.id ? `<button class="btn-link" data-open-offer="${v.offer_id}">보기</button>` : ""}</td>
+                  </tr>`
+                )
+                .join("")}
+            </tbody></table>`
+          : `<p class="small muted">추적 중인 직구몰에 다른 빈티지는 없습니다.</p>`
+      }
     </div>
 
     <!-- Rich Wine Profile (Asommguide / Dotori Style) -->
@@ -513,8 +746,9 @@ async function openWineModal(offerId) {
 
     <!-- Domestic Price Sightings (Dotori / Asommguide Style) -->
     <div class="modal-section">
-      <h4>🇰🇷 국내 실구매가 비교 · 직접 입력 (어쏨가이드·마트/샵)</h4>
-      <p class="small muted" style="margin:0 0 8px">국내가는 비교용입니다. 입력값이 있으면 입력값(최근 10건 중앙값)을, 없으면 도토리와인 평균을 씁니다. 와인21 가격은 쓰지 않습니다.
+      <h4>🇰🇷 국내 판매가 비교 · 직접 입력</h4>
+      ${renderDomesticMarket(d)}
+      <p class="small muted" style="margin:0 0 8px">국내가는 비교용입니다. 직접 입력한 값이 있으면 그 값(최근 10건 중앙값)을, 없으면 도토리와인·비노봇·데일리샷 가격의 중앙값을 씁니다. 와인21 가격은 쓰지 않습니다.
         <a href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드에서 이 와인 검색 ↗</a></p>
       <form id="domestic-report-form" class="form-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <select id="dom-channel" style="flex:1 1 150px">
@@ -564,6 +798,9 @@ async function openWineModal(offerId) {
         : ""
     }
   `;
+
+  renderModalCharts(d);
+  $$("[data-open-offer]").forEach((b) => b.addEventListener("click", () => openWineModal(Number(b.dataset.openOffer))));
 
   $("#btn-modal-enrich")?.addEventListener("click", async () => {
     const btn = $("#btn-modal-enrich");
@@ -872,8 +1109,12 @@ function initEvents() {
 async function bootstrap() {
   initTabs();
   initEvents();
+  initChangesControls();
+  initDomesticSearch();
   await Promise.all([loadSummary(), loadRegions()]);
   await loadRecommendations();
+  loadDealStrip();
+  loadBacklogNote();
 }
 
 bootstrap().catch((err) => {

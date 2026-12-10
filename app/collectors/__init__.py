@@ -4,6 +4,7 @@ from app.collectors.base import BaseCollector, RawOffer
 from app.collectors.cafe24 import Cafe24Collector
 from app.collectors.hiddenwine import HiddenWineCollector
 from app.collectors.imweb import ImwebCollector
+from app.collectors.purpler import PurplerCollector
 from app.collectors.shopify import ShopifyCollector, TownWineCollector
 from app.collectors.woocommerce import WCellarCollector
 from app.config import STORES, StoreConfig
@@ -19,6 +20,8 @@ def get_collector(store_code: str) -> BaseCollector:
         return HiddenWineCollector(cfg)
     if cfg.platform == "cafe24":
         return Cafe24Collector(cfg)
+    if cfg.platform == "purpler":
+        return PurplerCollector(cfg)
     if cfg.platform == "imweb":
         return ImwebCollector(cfg)
     return ShopifyCollector(cfg)
@@ -33,5 +36,6 @@ __all__ = [
     "HiddenWineCollector",
     "Cafe24Collector",
     "ImwebCollector",
+    "PurplerCollector",
     "get_collector",
 ]

@@ -20,6 +20,10 @@ AUTO_SCHEDULE_ENABLED = os.getenv("AUTO_SCHEDULE_ENABLED", "true").lower() in ("
 
 MAX_ITEMS_PER_STORE = int(os.getenv("MAX_ITEMS_PER_STORE", "1000"))
 MAX_ENRICH_PER_RUN = int(os.getenv("MAX_ENRICH_PER_RUN", "120"))
+# Background overseas-price lookups (Vivino/Dotori) for wines that still have none
+ENRICH_BATCH_SIZE = int(os.getenv("ENRICH_BATCH_SIZE", "60"))
+ENRICH_INTERVAL_MINUTES = int(os.getenv("ENRICH_INTERVAL_MINUTES", "5"))
+ENRICH_CONCURRENCY = int(os.getenv("ENRICH_CONCURRENCY", "3"))
 DEFAULT_CARD_FEE_RATE = float(os.getenv("DEFAULT_CARD_FEE_RATE", "0.01"))
 
 # Security: token required for state-changing API calls (unset = private network only)
@@ -38,7 +42,7 @@ class StoreConfig:
     code: str
     name: str
     base_url: str
-    platform: str  # shopify | woocommerce | hiddenwine | cafe24 | imweb
+    platform: str  # shopify | woocommerce | hiddenwine | cafe24 | imweb | purpler
     origin_region: str  # JP | EU | HK_GLOBAL
     origin_label: str
     currency: str  # JPY | EUR | HKD | USD | KRW
@@ -48,11 +52,15 @@ class StoreConfig:
     fta_eligible: bool = True
     notes: str = ""
     categories: tuple[tuple[str, str], ...] = ()
+    # True when the platform's vendor/producer field really names the producer.
+    # Some stores put their own name, an importer or internal codes there instead.
+    vendor_is_producer: bool = False
 
 
 STORES: dict[str, StoreConfig] = {
     "winezip": StoreConfig(
         code="winezip",
+        vendor_is_producer=True,
         name="와인집 (WineZip)",
         base_url="https://winezip.co.kr",
         platform="shopify",
@@ -77,6 +85,7 @@ STORES: dict[str, StoreConfig] = {
     ),
     "directwine": StoreConfig(
         code="directwine",
+        vendor_is_producer=True,
         name="다이렉트와인.샵",
         base_url="https://www.directwine.shop",
         platform="shopify",
@@ -99,6 +108,7 @@ STORES: dict[str, StoreConfig] = {
     ),
     "xwine": StoreConfig(
         code="xwine",
+        vendor_is_producer=True,
         name="엑스와인 (xwine.club)",
         base_url="https://xwine.club",
         platform="shopify",
@@ -132,6 +142,7 @@ STORES: dict[str, StoreConfig] = {
     ),
     "hiddenwine": StoreConfig(
         code="hiddenwine",
+        vendor_is_producer=True,
         name="히든와인 (Hiddenwine)",
         base_url="https://hiddenwine.co.kr",
         platform="hiddenwine",
@@ -173,5 +184,17 @@ STORES: dict[str, StoreConfig] = {
             ("White", "/88"),
             ("Sparkling", "/champagne"),
         ),
+    ),
+    "purpler": StoreConfig(
+        code="purpler",
+        vendor_is_producer=True,
+        name="퍼플러 (Purpler)",
+        base_url="https://www.purpler.co.kr",
+        platform="purpler",
+        origin_region="HK_GLOBAL",
+        origin_label="글로벌 구매대행",
+        currency="KRW",
+        pricing_mode="ddp",
+        notes="와인 구매대행 · 세금과 배송비 모두 포함된 원화가",
     ),
 }

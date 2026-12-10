@@ -45,6 +45,10 @@ EXCLUSIVE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("barbera", ("barbera", "바르베라")),
     ("dolcetto", ("dolcetto", "돌체토")),
     ("langhe", ("langhe", "랑게")),
+    # appellation tiers that share words ("Côtes de Nuits-Villages" vs "Hautes-Côtes de Nuits")
+    ("hautes_cotes", ("hautes cotes", "hautes-cotes", "오뜨 꼬뜨", "오트 코트")),
+    ("villages", ("villages", "빌라쥬", "빌라지")),
+    ("plenitude", (" p2", " p3", "plenitude", "플레니튜드")),
 )
 
 
@@ -122,6 +126,120 @@ def is_cuvee_compatible(target_text: str, candidate_text: str) -> bool:
         if t_has != c_has:
             return False
     return True
+
+
+# Appellation, grape, tier and style words alone MUST NOT cause two different wines to match!
+GENERIC_NAME_TOKENS = {
+    "grand", "premier", "1er", "villages", "vieilles", "vieille", "vignes", "vigne", "vv",
+    "cuvee", "reserve", "reserva", "riserva", "brut", "nature", "extra", "rose", "blanc",
+    "rouge", "bianco", "rosso", "tinto", "estate", "vineyard", "vineyards", "winery",
+    "cellars", "family", "selection", "old", "vines", "sec", "dry", "red", "white",
+    "sparkling", "superiore", "gran", "noble", "single", "vineyard", "clos", "les", "di",
+    "그랑", "크뤼", "프리미에", "빌라쥬", "비에유", "뀌베", "리저브", "브뤼", "로제", "블랑",
+    "bolgheri", "valpolicella", "langhe", "alba", "asti", "ribera", "duero", "mendoza",
+    "marlborough", "mosel", "rheingau", "alsace", "loire", "rhone", "cotes", "nuits", "beaune", "hautes",
+    "chateauneuf", "pape", "sancerre", "pouilly", "fume", "fuisse", "vouvray", "savigny",
+    "marsannay", "fixin", "georges", "morey", "denis", "vougeot", "corton", "charlemagne",
+    "aloxe", "santenay", "rully", "mercurey", "givry", "macon", "aubin", "graves", "pessac",
+    "leognan", "sauternes", "medoc", "morgon", "fleurie", "beaujolais", "amarone", "ripasso",
+    "soave", "etna", "priorat", "toro", "rueda", "douro", "tokaji", "mclaren", "otago",
+    "paso", "robles", "willamette", "샤또네프", "뉘", "생", "본",
+    "brunello", "montalcino", "barolo", "barbaresco", "chianti", "classico", "toscana",
+    "bordeaux", "pauillac", "margaux", "pomerol", "saint", "emilion", "julien", "estephe",
+    "burgundy", "bourgogne", "chablis", "meursault", "puligny", "chassagne", "montrachet",
+    "gevrey", "chambertin", "chambolle", "musigny", "vosne", "romanee", "pommard", "volnay",
+    "champagne", "extra", "napa", "valley", "sonoma", "california", "rioja", "barossa",
+    "cabernet", "sauvignon", "merlot", "pinot", "noir", "chardonnay", "syrah", "shiraz",
+    "riesling", "nebbiolo", "sangiovese", "grenache", "blanc", "rouge", "superiore",
+    "브루넬로", "몬탈치노", "바롤로", "바르바레스코", "키안티", "클라시코", "토스카나",
+    "보르도", "포이약", "마고", "포므롤", "부르고뉴", "샤블리", "뫼르소", "샹볼", "뮈지니",
+    "쥬브레", "샹베르탱", "카베르네", "까베르네", "소비뇽", "쇼비뇽", "메를로", "피노",
+    "누아", "피노누아", "샤르도네", "샤도네이", "시라", "쉬라즈", "리슬링", "네비올로",
+    "산지오베제", "리제르바", "리저브", "나파", "밸리",
+}
+RED_WORDS = ("rouge", "rosso", "tinto", " red", "루즈", "레드", "로쏘")
+WHITE_WORDS = ("blanc", "bianco", "white", "블랑", "화이트", "비앙코")
+# "blanc" inside these is a grape or a style, not the wine's colour
+WHITE_NOT_COLOUR = ("sauvignon blanc", "chenin blanc", "pinot blanc", "blanc de", "소비뇽 블랑",
+                    "쇼비뇽 블랑", "슈냉 블랑", "피노 블랑", "블랑 드", "cabernet sauvignon")
+
+
+def _stated_colour(text: str) -> str | None:
+    low = f" {_strip_accents(text).lower()} "
+    for phrase in WHITE_NOT_COLOUR:
+        low = low.replace(phrase, " ")
+    red = any(w in low for w in RED_WORDS)
+    white = any(w in low for w in WHITE_WORDS)
+    if red == white:
+        return None
+    return "red" if red else "white"
+
+
+def name_match_score(
+    english_name: str | None,
+    korean_name: str | None,
+    cand_en: str,
+    cand_kr: str,
+    producer: str | None = None,
+) -> float:
+    """0-1 similarity between our wine and a candidate listing (English or Korean name).
+
+    Requires the cuvée/tier/colour markers to agree and at least one distinctive
+    (producer or cuvée, not appellation or grape) word to match; 0.0 means "different wine".
+    """
+    target_full = f"{english_name or ''} {korean_name or ''} {producer or ''}".strip()
+    cand_full = f"{cand_en} {cand_kr}".strip()
+    if not cand_full or not is_cuvee_compatible(target_full, cand_full):
+        return 0.0
+    t_col, c_col = _stated_colour(target_full), _stated_colour(cand_full)
+    if t_col and c_col and t_col != c_col:  # Marsannay Rouge is not Marsannay Blanc
+        return 0.0
+
+    prod_toks = _norm_tokens(producer or "")
+
+    def side(target: str | None, cand: str) -> float:
+        t_toks = _norm_tokens(target or "")
+        c_toks = _norm_tokens(cand)
+        if not t_toks or not c_toks:
+            return 0.0
+        t_distinct = t_toks - GENERIC_NAME_TOKENS
+        c_distinct = c_toks - GENERIC_NAME_TOKENS
+        # A name made only of grape/appellation words ("Cabernet Sauvignon") identifies nothing
+        if not t_distinct or not (t_distinct & c_distinct):
+            return 0.0
+        # Sharing only the producer is not enough: "Gaja Sperss" is not "Gaja Dagromis".
+        t_cuvee = t_distinct - prod_toks
+        if prod_toks & t_toks and t_cuvee and not (t_cuvee & c_toks):
+            return 0.0
+        # Different producer on the same vineyard ("Rouget Echezeaux" vs "Charlopin
+        # Echezeaux"): unless the producer is shared, every distinctive word of the
+        # candidate must appear in our name ("Sassicaia" alone still matches).
+        prod_distinct = prod_toks - GENERIC_NAME_TOKENS
+        # The producer counts as shared only when all its words are there (A.F. Gros ≠ Michel Gros)
+        prod_shared = bool(prod_distinct) and prod_distinct <= c_toks
+        if not prod_shared and (prod_distinct & c_toks) and len(prod_distinct) > 1:
+            return 0.0  # half the producer's name is another family member's domaine
+        if not prod_shared and not c_distinct <= t_toks:
+            return 0.0
+        # Most of our distinctive words must be there ("Kistler Trenton Roadhouse" is not
+        # "Kistler Chardonnay"), and a candidate naming a cuvée we don't have is another wine
+        # ("Benoît Lahaye Grand Cru" is not "Benoît Lahaye Violaine").
+        required = t_distinct if prod_shared else (t_cuvee or t_distinct)
+        if len(required & c_toks) / len(required) <= 0.5 and len(required) > 1:
+            return 0.0
+        if prod_distinct and not t_cuvee and (c_distinct - prod_toks - t_toks):
+            return 0.0
+        # A listing that leaves the producer out ("Sassicaia") is measured against our name
+        # without the producer words
+        base = t_toks if prod_shared or not (t_toks - prod_toks) else t_toks - prod_toks
+        ov = len(base & c_toks)
+        prec = len(t_toks & c_toks) / len(c_toks)
+        rec = ov / len(base)
+        if ov < min(2, len(base), len(c_toks)) or not (prec >= 0.55 or rec >= 0.65):
+            return 0.0
+        return (2 * prec * rec) / max(0.01, prec + rec)
+
+    return max(side(english_name, cand_en), side(korean_name, cand_kr))
 
 
 def _build_search_queries(english_name: str | None, korean_name: str | None) -> list[str]:
@@ -213,28 +331,6 @@ async def fetch_dotori_domestic_price(
     if not candidates:
         return None
 
-    # Appellation & grape words alone MUST NOT cause two different producers to match!
-    generic_tokens = {
-        "brunello", "montalcino", "barolo", "barbaresco", "chianti", "classico", "toscana",
-        "bordeaux", "pauillac", "margaux", "pomerol", "saint", "emilion", "julien", "estephe",
-        "burgundy", "bourgogne", "chablis", "meursault", "puligny", "chassagne", "montrachet",
-        "gevrey", "chambertin", "chambolle", "musigny", "vosne", "romanee", "pommard", "volnay",
-        "champagne", "extra", "napa", "valley", "sonoma", "california", "rioja", "barossa",
-        "cabernet", "sauvignon", "merlot", "pinot", "noir", "chardonnay", "syrah", "shiraz",
-        "riesling", "nebbiolo", "sangiovese", "grenache", "blanc", "rouge", "superiore",
-        "브루넬로", "몬탈치노", "바롤로", "바르바레스코", "키안티", "클라시코", "토스카나",
-        "보르도", "포이약", "마고", "포므롤", "부르고뉴", "샤블리", "뫼르소", "샹볼", "뮈지니",
-        "쥬브레", "샹베르탱", "카베르네", "까베르네", "소비뇽", "쇼비뇽", "메를로", "피노",
-        "누아", "피노누아", "샤르도네", "샤도네이", "시라", "쉬라즈", "리슬링", "네비올로",
-        "산지오베제", "리제르바", "리저브", "나파", "밸리",
-    }
-
-    target_full = f"{english_name or ''} {korean_name or ''} {producer or ''}".strip()
-    target_en_tokens = _norm_tokens(english_name or "")
-    target_kr_tokens = _norm_tokens(korean_name or "")
-    target_distinct_en = target_en_tokens - generic_tokens
-    target_distinct_kr = target_kr_tokens - generic_tokens
-
     best_item: dict[str, Any] | None = None
     best_score = 0.0
 
@@ -246,38 +342,7 @@ async def fetch_dotori_domestic_price(
 
         cand_en = f"{item.get('winery') or ''} {item.get('wine_name_eng') or ''}".strip()
         cand_kr = f"{item.get('wine_name') or ''} {item.get('adj_wine_name') or ''}".strip()
-        cand_full = f"{cand_en} {cand_kr}".strip()
-
-        if not is_cuvee_compatible(target_full, cand_full):
-            continue
-
-        # Score English token overlap AND Korean token overlap separately,
-        # REQUIRING at least 1 distinctive producer/cuvée token match!
-        en_score = 0.0
-        if target_en_tokens and cand_en:
-            c_en_toks = _norm_tokens(cand_en)
-            c_distinct_en = c_en_toks - generic_tokens
-            distinct_ov_en = len(target_distinct_en & c_distinct_en)
-            if c_en_toks and (distinct_ov_en >= 1 or not target_distinct_en):
-                ov = len(target_en_tokens & c_en_toks)
-                prec = ov / len(c_en_toks)
-                rec = ov / len(target_en_tokens)
-                if ov >= min(2, len(target_en_tokens)) and (prec >= 0.55 or rec >= 0.65):
-                    en_score = (2 * prec * rec) / max(0.01, prec + rec)
-
-        kr_score = 0.0
-        if target_kr_tokens and cand_kr:
-            c_kr_toks = _norm_tokens(cand_kr)
-            c_distinct_kr = c_kr_toks - generic_tokens
-            distinct_ov_kr = len(target_distinct_kr & c_distinct_kr)
-            if c_kr_toks and (distinct_ov_kr >= 1 or not target_distinct_kr):
-                ov = len(target_kr_tokens & c_kr_toks)
-                prec = ov / len(c_kr_toks)
-                rec = ov / len(target_kr_tokens)
-                if ov >= min(2, len(target_kr_tokens)) and (prec >= 0.55 or rec >= 0.65):
-                    kr_score = (2 * prec * rec) / max(0.01, prec + rec)
-
-        score = max(en_score, kr_score)
+        score = name_match_score(english_name, korean_name, cand_en, cand_kr, producer)
         if score >= 0.62 and score > best_score:
             best_score = score
             best_item = item
@@ -474,13 +539,17 @@ async def fetch_wine21_tasting_only(
 MANUAL_REPORT_LIMIT = 10
 
 
+SOURCE_LABELS = {"dotori": "도토리와인", "vinobot": "비노봇", "dailyshot": "데일리샷"}
+
+
 def recompute_domestic_reference(conn: Any, wine_id: int) -> int | None:
     """Pick the domestic (Korean) comparison price for a wine and store it in ``domestic_street_krw``.
 
     The domestic price is ONLY a comparison reference; it never decides whether a wine is
     listed. Priority:
     1. Median of the latest prices people entered by hand (마트·보틀샵·어쏨가이드 등)
-    2. Dotori Wine consumer purchase average
+    2. Median of the automated sources: Dotori Wine purchase average, 비노봇, 데일리샷
+    The low-high range across every source is kept in domestic_ref_min/max_krw.
     Wine21 importer prices are never used.
     """
     rows = conn.execute(
@@ -492,12 +561,30 @@ def recompute_domestic_reference(conn: Any, wine_id: int) -> int | None:
         (wine_id, MANUAL_REPORT_LIMIT),
     ).fetchall()
     w = conn.execute(
-        "SELECT dotori_price_avg_krw, domestic_price_count FROM wines WHERE id = ?", (wine_id,)
+        "SELECT dotori_price_avg_krw, domestic_price_count, domestic_price_min_krw, domestic_price_max_krw "
+        "FROM wines WHERE id = ?",
+        (wine_id,),
     ).fetchone()
+
+    auto: dict[str, int] = {}
+    span: list[int] = []
+    if w and w["dotori_price_avg_krw"]:
+        auto["dotori"] = int(w["dotori_price_avg_krw"])
+        span += [int(v) for v in (w["domestic_price_min_krw"], w["domestic_price_max_krw"]) if v]
+    for r in conn.execute(
+        "SELECT source, price_krw FROM domestic_market_prices WHERE wine_id = ?", (wine_id,)
+    ).fetchall():
+        span.append(int(r["price_krw"]))
+    from app.services.domestic_market import market_price_summary  # local: avoids an import cycle
+
+    auto.update(market_price_summary(conn, wine_id) or {})
+    span += list(auto.values())
+
     ref: int | None = None
     source: str | None = None
     if rows:
         prices = sorted(int(r["price_krw"]) for r in rows)
+        span += prices
         mid = len(prices) // 2
         ref = prices[mid] if len(prices) % 2 else int(round((prices[mid - 1] + prices[mid]) / 2))
         channels = []
@@ -506,13 +593,23 @@ def recompute_domestic_reference(conn: Any, wine_id: int) -> int | None:
             if ch and ch not in channels:
                 channels.append(ch)
         source = f"국내 실구매 입력 {len(prices)}건 ({', '.join(channels[:3])})"
-    elif w and w["dotori_price_avg_krw"]:
-        ref = int(w["dotori_price_avg_krw"])
-        cnt = int(w["domestic_price_count"] or 0)
-        source = f"도토리와인 실구매가 ({cnt}건)" if cnt else "도토리와인 실구매가"
+    elif auto:
+        vals = sorted(auto.values())
+        mid = len(vals) // 2
+        ref = vals[mid] if len(vals) % 2 else int(round((vals[mid - 1] + vals[mid]) / 2))
+        names = [SOURCE_LABELS.get(k, k) for k in ("dotori", "vinobot", "dailyshot") if k in auto]
+        if len(auto) == 1 and "dotori" in auto:
+            cnt = int(w["domestic_price_count"] or 0)
+            source = f"도토리와인 실구매가 ({cnt}건)" if cnt else "도토리와인 실구매가"
+        else:
+            source = f"국내가 {'·'.join(names)} 중앙값" if len(names) > 1 else f"{names[0]} 국내가"
     conn.execute(
-        "UPDATE wines SET domestic_street_krw = ?, domestic_price_source = ? WHERE id = ?",
-        (ref, source, wine_id),
+        """
+        UPDATE wines SET domestic_street_krw = ?, domestic_price_source = ?,
+            domestic_ref_min_krw = ?, domestic_ref_max_krw = ?
+        WHERE id = ?
+        """,
+        (ref, source, min(span) if span and ref else None, max(span) if span and ref else None, wine_id),
     )
     return ref
 
@@ -522,14 +619,18 @@ def build_domestic_reference_links(
     english_name: str | None,
     dotori_url: str | None = None,
 ) -> dict[str, str]:
-    """Build quick comparison links to Korean domestic real-price communities (Dotori Wine & Asommguide)."""
+    """Search links to Korean domestic price sources and shops (Dotori, Asommguide, 데일리샷, 비노봇, 와인나라, Naver)."""
     q_kr = re.sub(r"\b(19|20)\d{2}\b", "", (korean_name or english_name or "")).strip()
     q_kr = re.sub(r"\[[^\]]*\]|\([^)]*\)", "", q_kr).strip()
     q_enc = quote_plus(q_kr[:45])
     q_en = re.sub(r"\b(19|20)\d{2}\b", "", english_name or "").strip()
     asomm_q = quote_plus((q_en if q_en and not re.search(r"[가-힣]", q_en) else q_kr)[:60])
+    en_q = quote_plus((q_en if q_en and not re.search(r"[가-힣]", q_en) else q_kr)[:60])
     return {
         "dotori_url": dotori_url or f"https://idataground.com/search?q={q_enc}",
         "asommguide_url": f"https://asommguide.shop/search-results?q={asomm_q}",
         "winenara_url": f"https://www.winenara.com/shop/product/product_lists?sh_keyword={q_enc}",
+        "dailyshot_url": f"https://dailyshot.co/m/search/result?q={en_q}",
+        "vinobot_url": f"https://vino-bot.com/?s={q_enc}",
+        "naver_url": f"https://search.naver.com/search.naver?query={quote_plus((q_kr or q_en)[:60] + ' 와인 가격')}",
     }

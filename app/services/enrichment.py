@@ -16,12 +16,14 @@ import logging
 import re
 import statistics
 import unicodedata
+from typing import Any
 from urllib.parse import quote_plus
 
 import httpx
 
 from app.config import USER_AGENT
 from app.services.geography import GeoMatch, canonicalize_external, merge_geo
+from app.services.domestic_market import fetch_dailyshot_prices
 from app.services.domestic_prices import (
     DotoriPurchaseSighting,
     fetch_dotori_domestic_price,
@@ -53,6 +55,7 @@ class ReferenceQuote:
     matched_title: str
     url: str | None = None
     is_eu_primary: bool = False
+    confidence: str | None = None  # high | medium | low (how well the quotes agree)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -60,6 +63,7 @@ class ReferenceQuote:
 
 @dataclass
 class EnrichmentData:
+    producer: str | None = None  # Vivino winery name
     vivino_rating: float | None = None
     vivino_ratings_count: int | None = None
     vivino_url: str | None = None
@@ -97,6 +101,8 @@ class EnrichmentData:
     dotori_sightings: list[DotoriPurchaseSighting] = field(default_factory=list)
     # Canonical geography resolved from Vivino / Dotori / Wine21 place strings
     geo: GeoMatch | None = None
+    # 데일리샷 domestic listings (None = not searched this time, [] = searched, nothing matched)
+    dailyshot_prices: list[Any] | None = None
 
 
 # Vivino shows retail prices of the visitor's market. Convert them to a comparable
@@ -153,6 +159,43 @@ def _norm_tokens(text: str) -> set[str]:
     return {t for t in ascii_s.split() if len(t) >= 2 and t not in stop and not t.isdigit()}
 
 
+# Tokens shared by thousands of wines: a match on these alone says nothing about the wine
+# ("Kusuda Pinot Noir" must not match "Pacific Pinot Pinot Noir").
+GENERIC_WINE_TOKENS = {
+    "pinot", "noir", "gris", "grigio", "blanc", "chardonnay", "cabernet", "sauvignon", "franc",
+    "merlot", "syrah", "shiraz", "grenache", "garnacha", "tempranillo", "riesling", "gamay",
+    "nebbiolo", "sangiovese", "malbec", "zinfandel", "chenin", "viognier", "mourvedre",
+    "monastrell", "carmenere", "pinotage", "verdejo", "albarino", "gewurztraminer", "gruner",
+    "veltliner", "moscato", "muscat", "semillon", "petit", "verdot", "rouge", "rose", "rosado",
+    "blanco", "tinto", "rosso", "bianco", "brut", "extra", "nature", "reserve", "reserva",
+    "riserva", "grand", "grande", "gran", "premier", "1er", "cuvee", "vieilles", "vignes", "old",
+    "vines", "estate", "selection", "classic", "classique", "village", "villages", "vin",
+    "vino", "sec", "demi", "millesime", "sparkling", "champagne", "bourgogne", "bordeaux",
+    "napa", "valley", "sonoma", "coast", "county", "superiore", "classico", "single", "vineyard",
+    "organic", "bio", "blend", "family", "wines", "cellars", "nv", "mv",
+}
+
+
+def with_producer(name: str, producer: str | None) -> str:
+    """Prefix a (Latin) producer when the listing title leaves it out ("Meursault Perrières")."""
+    if not producer or re.search(r"[가-힣]", producer):
+        return name or ""
+    p_tokens = _distinct(_norm_tokens(producer))
+    if not p_tokens:
+        return name or ""
+    if not name or re.search(r"[가-힣]", name):
+        # Producer + a Korean cuvée name would match the house's best-known wine instead;
+        # Korean titles get their English name from Dotori (see enrich_wine_record).
+        return name or ""
+    if p_tokens <= _norm_tokens(name):
+        return name
+    return f"{producer} {name}"
+
+
+def _distinct(tokens: set[str]) -> set[str]:
+    return {t for t in tokens if t not in GENERIC_WINE_TOKENS}
+
+
 def _clean_vivino_query_no_vintage(english_name: str) -> str:
     """Build a wine-level query WITHOUT vintage year so Vivino returns multiple vintages for stable median pricing."""
     q = re.sub(r"[가-힣]+", " ", english_name or "").strip()
@@ -183,7 +226,7 @@ def compute_fair_ex_tax_krw(
         return None, None, None
     if len(valid) == 1:
         q = valid[0]
-        return q.ex_tax_krw, q.source_code, "single"
+        return q.ex_tax_krw, q.source_code, q.confidence or "single"
     if len(valid) == 2:
         q1, q2 = sorted(valid, key=lambda x: x.ex_tax_krw)
         spread = q2.ex_tax_krw / max(1, q1.ex_tax_krw)
@@ -304,65 +347,124 @@ def _extract_single_match_usd_price(match_item: dict, fx_rates: dict[str, float]
     return None
 
 
+# A seller that lists one flat price for many vintages (often a placeholder or an
+# old-stock price) is not a market signal: an identical amount on this many vintages
+# is counted as a single listing and dropped when other quotes exist.
+FLAT_PRICE_MIN_VINTAGES = 3
+FLAT_OUTLIER_BAND = (0.6, 1.6)
+# Exact-vintage quote is trusted when it sits within this band of the neighbour consensus.
+EXACT_AGREEMENT_BAND = (0.6, 1.7)
+
+
+def _weighted_median(pairs: list[tuple[float, float]]) -> float:
+    """Median of (value, weight) pairs."""
+    pairs = sorted(pairs)
+    total = sum(w for _, w in pairs)
+    acc = 0.0
+    for value, weight in pairs:
+        acc += weight
+        if acc >= total / 2:
+            return value
+    return pairs[-1][0]
+
+
 def _compute_robust_all_vintage_usd(
     same_wine_items: list[dict],
     target_vintage: int | None,
     fx_rates: dict[str, float],
-) -> tuple[float | None, str]:
-    """Aggregate prices across multiple vintages of the SAME wine_id to eliminate thin-vintage spikes.
+) -> tuple[float | None, str, str | None]:
+    """Vintage-aware overseas price from the per-vintage Vivino quotes of ONE wine.
 
-    - If target_vintage is recent (>= 2016) or None: prefer recent vintages (>= 2015) so rare
-      collector old-vintage quotes ($392 for 2008 Caymus) don't distort current market price ($80)!
-    - If target_vintage is older (< 2016): prefer vintages within ±5 years, else all vintages.
-    - Apply outlier trimming when 3+ vintage quotes exist.
+    Returns (usd, basis, confidence) where confidence is high | medium | low.
+
+    1. One quote per vintage (median if a vintage appears twice).
+    2. Drop flat outlier prices: the same amount on 3+ vintages that is far from the other
+       vintages' median is one seller's listing, not a market.
+    3. Keep the target's era (recent targets ignore collector old vintages and vice versa).
+    4. The exact vintage wins when the neighbouring vintages agree with it; otherwise a
+       median weighted by vintage distance (closer vintages count more) is used.
     """
-    priced_entries: list[tuple[int | None, float, str]] = []
+    per_year: dict[int | None, list[float]] = {}
     for it in same_wine_items:
         p_usd = _extract_single_match_usd_price(it, fx_rates)
         if not p_usd or p_usd < 5.0:
             continue
         yr_raw = (it.get("vintage") or {}).get("year")
-        try:
-            yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
-        except ValueError:
-            yr = None
-        p_obj = it.get("price") or ((it.get("prices") or [{}])[0])
-        p_type = str(p_obj.get("type") or "") if isinstance(p_obj, dict) else ""
-        priced_entries.append((yr, p_usd, p_type))
+        yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
+        per_year.setdefault(yr, []).append(p_usd)
+    if not per_year:
+        return None, "", None
+    entries = [(yr, statistics.median(v)) for yr, v in per_year.items()]
 
-    if not priced_entries:
-        return None, ""
+    # 2. flat-price listings
+    by_amount: dict[float, int] = {}
+    for _, p in entries:
+        by_amount[round(p, 2)] = by_amount.get(round(p, 2), 0) + 1
+    flat = {a for a, n in by_amount.items() if n >= FLAT_PRICE_MIN_VINTAGES}
+    flat_dropped = 0
+    if flat:
+        kept = [e for e in entries if round(e[1], 2) not in flat]
+        if len(kept) >= 2:
+            # Only an outlier flat price is dropped: a common shelf price ($169.99 on three
+            # vintages) is real market data; $1,225 on four vintages of a $500 wine is not.
+            ref = statistics.median(p for _, p in kept)
+            lo, hi = FLAT_OUTLIER_BAND
+            bad = {a for a in flat if not (lo * ref <= a <= hi * ref)}
+            if bad:
+                before = len(entries)
+                entries = [e for e in entries if round(e[1], 2) not in bad]
+                flat_dropped = before - len(entries)
 
-    # Select cohort matching the target wine's era so collector old-vintages don't pollute recent releases
-    cohort: list[tuple[int | None, float, str]] = []
+    # 3. era cohort
     if target_vintage is None or target_vintage >= 2016:
-        cohort = [e for e in priced_entries if e[0] is None or e[0] >= 2015]
+        cohort = [e for e in entries if e[0] is None or e[0] >= 2015]
     else:
-        cohort = [e for e in priced_entries if e[0] is not None and abs(e[0] - target_vintage) <= 5]
+        cohort = [e for e in entries if e[0] is not None and abs(e[0] - target_vintage) <= 8]
+    pool = cohort or entries
 
-    pool = cohort if cohort else priced_entries
-    prices = sorted(e[1] for e in pool)
+    def distance(yr: int | None) -> float:
+        if target_vintage is None or yr is None:
+            return 0.0 if (target_vintage is None and yr is None) else 3.0
+        return float(abs(yr - target_vintage))
 
-    # If multiple prices exist, trim extreme top spikes (> 2.2x of lower half median)
-    if len(prices) >= 3:
-        low_med = statistics.median(prices[: max(2, (len(prices) + 1) // 2)])
-        trimmed = [p for p in prices if p <= low_med * 2.2]
-        final_usd = statistics.median(trimmed or prices)
-        basis = f"비비노 전빈티지 중앙값 ({len(trimmed or prices)}개 빈티지)"
-    elif len(prices) == 2:
-        # If 2 quotes diverge wildly (>2x, e.g. one rare old vintage), take the lower mainstream price
-        if prices[1] / prices[0] > 2.0:
-            final_usd = prices[0]
-            basis = "비비노 현행 시세 (이상치 제외)"
-        else:
-            final_usd = statistics.median(prices)
-            basis = "비비노 전빈티지 중앙값 (2개 빈티지)"
+    def neighbour_consensus(items: list[tuple[int | None, float]]) -> float | None:
+        if not items:
+            return None
+        wmed = _weighted_median([(p, 1.0 / (1.0 + distance(y) / 3.0)) for y, p in items])
+        inliers = [(y, p) for y, p in items if 0.5 * wmed <= p <= 2.0 * wmed]
+        return _weighted_median([(p, 1.0 / (1.0 + distance(y) / 3.0)) for y, p in inliers or items])
+
+    note = f" · 일괄가 {flat_dropped}개 제외" if flat_dropped else ""
+    exact = next((p for y, p in pool if y == target_vintage), None) if target_vintage else None
+    if exact is None and target_vintage is None:
+        exact = next((p for y, p in pool if y is None), None)
+    neighbours = [(y, p) for y, p in pool if not (y == target_vintage or (target_vintage is None and y is None))]
+    nb = neighbour_consensus(neighbours)
+    label_year = f"{target_vintage} 빈티지" if target_vintage else "NV"
+
+    if exact is not None:
+        if nb is None:
+            return round(exact, 2), f"비비노 {label_year} 시세 (비교 빈티지 없음){note}", "low"
+        lo, hi = EXACT_AGREEMENT_BAND
+        if lo * nb <= exact <= hi * nb:
+            conf = "high" if len(neighbours) >= 2 else "medium"
+            return round(exact, 2), f"비비노 {label_year} 시세 (주변 {len(neighbours)}개 빈티지와 일치){note}", conf
+        blended = _weighted_median([(exact, 1.0)] + [(p, 1.0 / (1.0 + distance(y) / 3.0)) for y, p in neighbours])
+        return round(blended, 2), f"비비노 빈티지 가중 중앙값 ({label_year} 시세가 주변과 차이 큼){note}", "low"
+
+    if nb is None:
+        return None, "", None
+    n = len(neighbours)
+    spread = max(p for _, p in neighbours) / max(1e-6, min(p for _, p in neighbours))
+    if n >= 3 and spread <= 2.5:
+        conf = "medium"
+    elif n >= 2:
+        conf = "low" if spread > 2.5 else "medium"
     else:
-        final_usd = prices[0]
-        yr_tag = f"{pool[0][0]} 빈티지" if pool[0][0] else "단일 시세"
-        basis = f"비비노 단일 시세 참고 ({yr_tag})"
-
-    return round(final_usd, 2), basis
+        conf = "low"
+    nearest = min(neighbours, key=lambda e: distance(e[0]))[0]
+    near_txt = f", 가장 가까운 {nearest}년" if nearest else ""
+    return round(nb, 2), f"비비노 빈티지 가중 중앙값 ({n}개 빈티지{near_txt}){note}", conf
 
 
 async def fetch_vivino_enrichment(
@@ -371,6 +473,7 @@ async def fetch_vivino_enrichment(
     vintage: int | None,
     country_hint: str | None,
     fx_rates: dict[str, float],
+    producer: str | None = None,
 ) -> tuple[EnrichmentData, ReferenceQuote | None]:
     """Query Vivino WITHOUT vintage to collect all vintages of the exact same wine & compute stable median price."""
     data = EnrichmentData()
@@ -400,6 +503,12 @@ async def fetch_vivino_enrichment(
     q_tokens = _norm_tokens(english_name)
     if len(q_tokens) < 2:
         return data, None
+    q_distinct = _distinct(q_tokens)
+    if not q_distinct:
+        return data, None
+    # Producer tokens that must all appear in the candidate (avoids "Berthaut-Gerbet" ->
+    # "Vincent et Denis Berthaut"). Only Latin producer names are usable here.
+    prod_tokens = _distinct(_norm_tokens(producer or "")) if producer and not re.search(r"[가-힣]", producer) else set()
 
     # Group matches by wine.id after STRICT cuvée/tier/color & token compatibility check
     grouped_by_wine_id: dict[int, list[dict]] = {}
@@ -431,6 +540,14 @@ async def fetch_vivino_enrichment(
 
         # Strict threshold: avoid wrong producer or wrong climat (e.g. A.F. Gros vs Anne Gros)
         if overlap < min(2, len(q_tokens)) or rec < 0.50 or f1 < 0.52:
+            continue
+        # Distinctive words (producer / cuvée names, not grapes or styles) must match too.
+        cand_distinct = _distinct(cand_tokens)
+        d_overlap = len(q_distinct & cand_distinct)
+        if d_overlap == 0 or d_overlap / len(q_distinct) < 0.5:
+            continue
+        winery_tokens = _norm_tokens(winery)
+        if prod_tokens and not prod_tokens <= (winery_tokens | cand_tokens):
             continue
 
         wid_int = int(wid)
@@ -470,6 +587,10 @@ async def fetch_vivino_enrichment(
     else:
         data.vivino_url = f"https://www.vivino.com/w/{best_wid}"
 
+    winery_obj = wine_obj.get("winery") or {}
+    if winery_obj.get("name"):
+        data.producer = str(winery_obj["name"]).strip()
+
     region_obj = wine_obj.get("region") or {}
     if region_obj.get("name"):
         data.region = str(region_obj["name"])
@@ -490,7 +611,7 @@ async def fetch_vivino_enrichment(
         data.image_url = f"https:{img_loc}" if img_loc.startswith("//") else img_loc
 
     # Compute robust all-vintage median overseas price across all matched vintages of this exact wine_id
-    usd_price, price_basis = _compute_robust_all_vintage_usd(same_wine_items, vintage, fx_rates)
+    usd_price, price_basis, price_conf = _compute_robust_all_vintage_usd(same_wine_items, vintage, fx_rates)
     quote_obj: ReferenceQuote | None = None
     if usd_price:
         data.vivino_price_usd = usd_price
@@ -511,6 +632,7 @@ async def fetch_vivino_enrichment(
                 matched_title=str(wine_obj.get("name") or v.get("name") or english_name),
                 url=data.vivino_url,
                 is_eu_primary=mc in EU_UK_MARKETS,
+                confidence=price_conf,
             )
 
     return data, quote_obj
@@ -535,23 +657,28 @@ async def enrich_wine_record(
     - Optional Wine21 tasting notes / 5-step style bars ONLY (zero Wine21 prices!)
     """
     combined = await extract_store_page_metadata(client, store_code, offer_url)
+    english_name = with_producer(english_name, producer)
 
     await asyncio.sleep(0.18)
-    viv_task = fetch_vivino_enrichment(client, english_name, vintage, country_hint, fx_rates)
+    viv_task = fetch_vivino_enrichment(client, english_name, vintage, country_hint, fx_rates, producer=producer)
     dotori_task = fetch_dotori_domestic_price(
         client, english_name=english_name, korean_name=korean_name, producer=producer
     )
     w21_tasting_task = fetch_wine21_tasting_only(
         client, english_name=english_name, korean_name=korean_name
     )
-
-    (viv_data, viv_quote), dotori_info, w21_meta = await asyncio.gather(
-        viv_task, dotori_task, w21_tasting_task
+    dailyshot_task = fetch_dailyshot_prices(
+        client, english_name=english_name, korean_name=korean_name, producer=producer, vintage=vintage
     )
+
+    (viv_data, viv_quote), dotori_info, w21_meta, dailyshot = await asyncio.gather(
+        viv_task, dotori_task, w21_tasting_task, dailyshot_task
+    )
+    combined.dailyshot_prices = dailyshot
 
     if not viv_data.vivino_price_usd and dotori_info and dotori_info.english_name:
         viv_data2, viv_quote2 = await fetch_vivino_enrichment(
-            client, dotori_info.english_name, vintage, country_hint, fx_rates
+            client, dotori_info.english_name, vintage, country_hint, fx_rates, producer=producer
         )
         if viv_data2.vivino_price_usd or viv_data2.vivino_rating:
             viv_data, viv_quote = viv_data2, viv_quote2
@@ -568,6 +695,8 @@ async def enrich_wine_record(
         combined.vivino_price_basis = viv_data.vivino_price_basis
     if viv_data.vivino_market_country:
         combined.vivino_market_country = viv_data.vivino_market_country
+    if viv_data.producer:
+        combined.producer = viv_data.producer
     if viv_data.region:
         combined.region = viv_data.region
     if viv_data.country:

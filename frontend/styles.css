@@ -888,3 +888,187 @@ table.simple-table th { color: var(--text-muted); font-weight: 600; }
   .score-bars-4 { grid-template-columns: repeat(2, 1fr); }
   .modal-hero { flex-direction: column; }
 }
+
+/* ===================== v4: Asommguide-style cards, price tracking, vintage charts ===================== */
+.wine-grid { grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 16px; }
+
+.wine-card.v4 { padding: 0; gap: 0; overflow: hidden; }
+.card-media {
+  position: relative;
+  height: 210px;
+  background: linear-gradient(180deg, #fbfaf8 0%, #f4f0ea 100%);
+  display: flex; align-items: center; justify-content: center;
+}
+.card-bottle, .strip-bottle { position: relative; height: 100%; width: 100%; display: flex; align-items: center; justify-content: center; color: #c9bfb3; }
+.card-bottle img, .strip-bottle img { position: relative; z-index: 1; max-height: 88%; max-width: 80%; object-fit: contain; mix-blend-mode: multiply; }
+.card-bottle img + .bottle-outline, .strip-bottle img + .bottle-outline { display: none; }
+.bottle-outline { height: 70%; }
+.card-flags { position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; z-index: 2; }
+.flag { font-size: 11.5px; font-weight: 700; padding: 3px 7px; border-radius: 5px; background: var(--burgundy); color: #fff; }
+.flag-sale { background: #8a3a43; }
+.flag-soldout { background: #6b6460; }
+.flag-low { background: #1e1916; color: #ffe7a3; }
+.card-grade {
+  position: absolute; top: 12px; right: 48px; z-index: 2;
+  width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center;
+  font-size: 12px; font-weight: 800; background: #fff; border: 1px solid var(--border-strong); color: var(--text-secondary);
+}
+.card-grade.grade-S { background: var(--burgundy); border-color: var(--burgundy); color: #fff; }
+.card-grade.grade-A { background: var(--burgundy-soft); border-color: #e2c4c9; color: var(--burgundy); }
+.wish-btn {
+  position: absolute; top: 10px; right: 12px; z-index: 2;
+  width: 30px; height: 30px; border-radius: 50%; border: 1px solid var(--border); background: #fff;
+  font-size: 16px; color: var(--text-secondary); cursor: pointer; line-height: 1;
+}
+.wish-btn.wish-on { color: var(--burgundy); border-color: #e2c4c9; }
+
+.card-body { padding: 14px 16px 10px; display: flex; flex-direction: column; gap: 5px; flex: 1; }
+.card-store { font-size: 12px; color: var(--text-primary); font-weight: 600; }
+.card-store span { color: var(--text-muted); font-weight: 500; }
+.card-title { margin: 0; font-size: 16px; line-height: 1.35; font-weight: 700; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.card-sub { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip-row { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 2px; }
+.chip { font-size: 12px; padding: 2px 8px; border-radius: 6px; background: #eeebe7; color: var(--text-secondary); font-weight: 600; }
+.chip-vintage { background: #e4e1dd; color: var(--text-primary); }
+.chip-vs { background: var(--gold-soft); color: var(--gold); }
+.chip-viv { background: var(--burgundy-soft); color: var(--burgundy); }
+.card-geo { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-price-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 4px; }
+.card-price { font-size: 19px; font-weight: 800; letter-spacing: -0.01em; }
+.card-score { font-size: 12px; font-weight: 700; color: var(--burgundy); white-space: nowrap; }
+.card-score.provisional { color: var(--text-muted); font-weight: 600; }
+.card-price-sub { font-size: 11.5px; color: var(--text-muted); }
+.card-cmp { margin-top: 2px; }
+.cmp { font-size: 12px; color: var(--text-secondary); }
+.cmp b { color: var(--text-primary); }
+.cmp-good b { color: var(--emerald); }
+.cmp-wait { color: var(--text-muted); font-style: italic; }
+.card-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 0 16px 16px; }
+.btn-ghost, .btn-solid {
+  height: 38px; border-radius: 8px; font-size: 13.5px; font-weight: 600; display: grid; place-items: center;
+  cursor: pointer; text-decoration: none; font-family: inherit;
+}
+.btn-ghost { background: #fff; border: 1px solid var(--text-primary); color: var(--text-primary); }
+.btn-solid { background: var(--text-primary); border: 1px solid var(--text-primary); color: #fff; }
+.btn-ghost:hover { background: var(--bg-subtle); }
+.btn-solid:hover { background: #000; }
+
+/* Deal strip (hero) */
+.deal-strip {
+  background: radial-gradient(120% 140% at 0% 0%, #4a2026 0%, #1e1214 55%, #120b0c 100%);
+  border-radius: 16px; padding: 22px 22px 18px; margin-bottom: 18px; color: #fff;
+}
+.deal-strip-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; margin-bottom: 14px; }
+.deal-strip-head h2 { margin: 0 0 4px; font-size: 22px; }
+.deal-strip-head p { margin: 0; font-size: 13px; color: #d8cfcb; }
+.deal-strip .btn-link { color: #fff; font-weight: 700; }
+.deal-strip-row { display: flex; gap: 12px; overflow-x: auto; padding-bottom: 6px; scroll-snap-type: x mandatory; }
+.strip-card {
+  flex: 0 0 210px; scroll-snap-align: start; background: #fff; color: var(--text-primary);
+  border-radius: 12px; padding: 12px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; position: relative;
+}
+.strip-bottle { height: 120px; }
+.strip-flags { position: absolute; top: 10px; left: 10px; display: flex; gap: 5px; z-index: 2; }
+.strip-title { font-weight: 700; font-size: 14px; line-height: 1.35; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.strip-price { display: flex; flex-direction: column; margin-top: 2px; }
+.strip-price s { font-size: 12px; color: var(--text-muted); }
+.strip-price strong { font-size: 17px; }
+
+.backlog-note {
+  background: var(--gold-soft); border: 1px solid #ecd9a8; color: #5d4512;
+  border-radius: 10px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px;
+}
+.provisional-note { margin: 8px 0 0; padding: 8px 10px; border-radius: 8px; background: var(--bg-subtle); color: var(--text-secondary); }
+
+/* Price change badges: icon + label, never colour alone */
+.chg { font-weight: 700; font-size: 12px; padding: 2px 7px; border-radius: 5px; white-space: nowrap; }
+.chg-down { background: var(--emerald-soft); color: var(--emerald); }
+.chg-up { background: var(--red-soft); color: var(--red); }
+.strip-flags .chg { background: #fff; border: 1px solid currentColor; }
+
+/* Price change tab */
+.changes-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin: 4px 0 14px; }
+.changes-controls select { height: 36px; border: 1px solid var(--border-strong); border-radius: 8px; padding: 0 10px; background: #fff; font-family: inherit; }
+.seg { display: inline-flex; border: 1px solid var(--border-strong); border-radius: 8px; overflow: hidden; background: #fff; }
+.seg button { border: 0; background: transparent; padding: 8px 14px; font-size: 13px; cursor: pointer; font-family: inherit; color: var(--text-secondary); }
+.seg button + button { border-left: 1px solid var(--border); }
+.seg button.on { background: var(--text-primary); color: #fff; font-weight: 600; }
+.changes-table { width: 100%; border-collapse: collapse; background: #fff; border: 1px solid var(--border); border-radius: 12px; overflow: hidden; }
+.changes-table th { text-align: left; font-size: 12px; color: var(--text-muted); font-weight: 600; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--bg-warm); }
+.changes-table td { padding: 10px 12px; border-bottom: 1px solid #f0ebe4; font-size: 13px; vertical-align: middle; }
+.changes-table tr[data-offer-id] { cursor: pointer; }
+.changes-table tr[data-offer-id]:hover td { background: #fcfaf7; }
+.changes-table .num { text-align: right; white-space: nowrap; }
+.ct-title { font-weight: 600; }
+.ct-sub { font-size: 11.5px; color: var(--text-muted); }
+.spark-cell { width: 140px; color: var(--text-secondary); }
+.spark-cell.down { color: var(--emerald); }
+.spark-cell.up { color: var(--red); }
+.spark-empty { font-size: 11.5px; color: var(--text-muted); }
+
+/* Charts */
+.chart-box { width: 100%; min-height: 60px; }
+.line-chart .grid, .vintage-chart .grid { stroke: #ece6de; stroke-width: 1; }
+.line-chart .axis, .vintage-chart .axis { fill: var(--text-muted); font-size: 11px; }
+.vintage-chart .axis-strong { fill: var(--text-primary); font-weight: 700; }
+.line-chart .end-label { fill: var(--text-secondary); font-size: 11px; }
+.line-chart .crosshair { stroke: var(--text-muted); stroke-width: 1; stroke-dasharray: 3 3; }
+.vintage-chart .bar.current { stroke: var(--text-primary); stroke-width: 2; }
+.vintage-chart .bar.hover { opacity: 0.8; }
+.vintage-chart .bar-label { fill: var(--text-primary); font-size: 11px; font-weight: 700; }
+.vintage-chart .on-sale-dot { fill: var(--burgundy); stroke: #fff; stroke-width: 1.5; }
+.chart-tip {
+  position: absolute; z-index: 5; pointer-events: none; background: #1e1916; color: #fff;
+  border-radius: 8px; padding: 8px 10px; font-size: 12px; line-height: 1.5; box-shadow: var(--shadow-md); white-space: nowrap;
+}
+.chart-tip .tip-date { color: #cfc6bf; font-size: 11px; margin-bottom: 2px; }
+.chart-tip i, .chart-legend i { display: inline-block; width: 9px; height: 9px; border-radius: 2px; margin-right: 6px; vertical-align: 0; }
+.chart-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: var(--text-secondary); margin-top: 6px; }
+.chart-table { margin-top: 8px; font-size: 13px; }
+.chart-table summary { cursor: pointer; color: var(--text-secondary); }
+.vintage-table { margin-top: 10px; }
+.vintage-table tr.is-current td { background: var(--gold-soft); }
+
+/* Vintage heat table */
+.heat-wrap { overflow-x: auto; }
+.heat-table { border-collapse: separate; border-spacing: 2px; font-size: 12px; min-width: 100%; }
+.heat-table th { font-weight: 600; color: var(--text-muted); padding: 4px 6px; white-space: nowrap; }
+.heat-table th.hl { color: var(--text-primary); }
+.heat-table td { text-align: center; padding: 6px 4px; border-radius: 4px; min-width: 30px; font-variant-numeric: tabular-nums; font-weight: 600; }
+.heat-table td.na { color: #c9bfb3; background: #f6f3ef; }
+.heat-table .sticky-col { position: sticky; left: 0; background: #fff; text-align: left; color: var(--text-primary); z-index: 1; }
+
+@media (max-width: 900px) {
+  .wine-grid { grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .card-media { height: 170px; }
+  .changes-table th:nth-child(6), .changes-table td:nth-child(6) { display: none; }
+}
+@media (max-width: 520px) {
+  .wine-grid { grid-template-columns: 1fr; }
+}
+
+/* v4 header: 6 tabs + actions on one line on laptop widths */
+@media (max-width: 1480px) {
+  .brand-sub { display: none; }
+  .nav-tab { padding: 7px 10px; }
+}
+@media (max-width: 1280px) {
+  .topbar-actions .btn { padding-left: 10px; padding-right: 10px; }
+}
+@media (max-width: 900px) {
+  .nav-tabs { max-width: 100%; overflow-x: auto; flex-wrap: nowrap; scrollbar-width: none; }
+  .nav-tab { white-space: nowrap; flex: 0 0 auto; }
+}
+
+/* Domestic price search */
+.dom-search { display: flex; gap: 8px; margin: 12px 0; }
+.dom-search input { flex: 1; min-width: 0; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border, #ddd); font-size: 15px; background: var(--bg-card); color: inherit; }
+.dom-results { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; margin-top: 12px; }
+.dom-col { background: var(--bg-card); border: 1px solid var(--border, #e5e5e5); border-radius: 12px; padding: 12px 14px; overflow: hidden; }
+.dom-col h4 { margin: 0 0 8px; }
+.dom-col table { width: 100%; }
+.dom-col td { vertical-align: top; padding: 6px 4px; border-top: 1px solid var(--border, #eee); }
+.dom-col td.num, table.dom-market td.num { text-align: right; white-space: nowrap; }
+table.dom-market { width: 100%; margin-bottom: 8px; }
+table.dom-market th, table.dom-market td:first-child, table.dom-market td:nth-child(3) { white-space: nowrap; }
+table.dom-market td:nth-child(2) { word-break: keep-all; }
