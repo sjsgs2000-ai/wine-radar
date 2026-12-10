@@ -29,6 +29,7 @@ from app.services.domestic_prices import recompute_domestic_reference
 from app.services.domestic_market import match_vinobot, store_market_prices, sync_vinobot_catalog, vinobot_sync_due
 from app.services.enrichment import adjust_vivino_price_usd, enrich_wine_record
 from app.services.fx import get_cached_fx_rates, refresh_fx_rates
+from app.services.overseas_sync import download_overseas, import_overseas
 from app.services.geography import GeoMatch, geo_from_stored, merge_geo
 from app.services.normalizer import PROMO_BRACKET_RE, normalize_wine
 from app.services.producers import infer_producers, match_producer, same_producer_key
@@ -441,6 +442,16 @@ def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> No
         else GeoMatch()
     )
     geo = merge_geo(cur_geo, edata.geo or GeoMatch())
+    if (edata.vivino_market_country or "").upper() == "KR":
+        # A Korean-market lookup (local PC) must not replace an overseas price imported
+        # from the overseas server, nor store a tax-included Korean price as "overseas".
+        edata.vivino_price_usd = None
+        edata.vivino_price_basis = None
+        edata.vivino_market_country = None
+        edata.fair_price_krw = None
+        edata.fair_price_source = None
+        edata.fair_price_confidence = None
+        edata.quotes = []
     viv_krw = (
         int(round(edata.vivino_price_usd * usd_rate))
         if edata.vivino_price_usd
@@ -604,6 +615,19 @@ async def sync_vinobot_if_due(force: bool = False) -> int:
                 recompute_domestic_reference(conn, wid)
         rescore_all_offers(record_snapshot=False)
     return n
+
+
+async def sync_overseas_prices(url: str | None = None) -> dict[str, Any]:
+    """Download the overseas-server Vivino prices and apply them to local wines."""
+    payload = await download_overseas(url)
+    if not payload:
+        return {"status": "unavailable", "matched": 0, "priced": 0}
+    async with _pipeline_lock:
+        with get_conn() as conn:
+            res = import_overseas(conn, payload)
+        if res["priced"]:
+            rescore_all_offers(record_snapshot=False)
+    return {"status": "ok", "generated_at": payload.get("generated_at"), **res}
 
 
 @dataclass

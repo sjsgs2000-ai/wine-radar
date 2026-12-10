@@ -1,0 +1,70 @@
+name: Overseas Vivino prices
+
+# Vivino shows Korean (tax-included) prices to Korean IPs. This job runs on GitHub's
+# US servers, looks the direct-import wines up on Vivino and publishes
+# overseas_prices.json to the `overseas-data` branch. The local app downloads it
+# (OVERSEAS_PRICES_URL) every few hours.
+
+on:
+  schedule:
+    - cron: "30 20 * * *"   # 05:30 KST, before the 08:00 local collection
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: "Vivino lookup batches (60 wines each)"
+        default: "15"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: overseas-prices
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      DATABASE_PATH: data/wine_radar.db
+      ENRICH_SKIP_DOMESTIC: "true"
+      ENRICH_CONCURRENCY: "2"
+      AUTO_SCHEDULE_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: Download previous results
+        run: |
+          curl -fsSL -o prev.json \
+            "https://raw.githubusercontent.com/${{ github.repository }}/overseas-data/overseas_prices.json" \
+            || echo '{}' > prev.json
+
+      - name: Collect store listings (no lookups yet)
+        run: python -m app.cli collect --max-items 0 --enrich-limit 0
+
+      - name: Skip wines looked up in earlier runs
+        run: python -m app.cli overseas-import --file prev.json --mark-enriched
+
+      - name: Look up new wines on Vivino
+        run: python -m app.cli enrich --batch 60 --rounds "${{ github.event.inputs.rounds || '15' }}"
+
+      - name: Export
+        run: python -m app.cli overseas-export --out overseas_prices.json --merge prev.json
+
+      - name: Publish to overseas-data branch
+        run: |
+          mkdir publish && cp overseas_prices.json publish/
+          cd publish
+          git init -q -b overseas-data
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add overseas_prices.json
+          git commit -qm "Overseas Vivino prices $(date -u +%F)"
+          git push -f "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" overseas-data

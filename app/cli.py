@@ -5,11 +5,14 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+from pathlib import Path
 
 import uvicorn
 
 from app.config import HOST, PORT
-from app.database import init_db
+from app.database import get_conn, init_db
+from app.services.domestic_sales import sync_domestic_sales
+from app.services.overseas_sync import download_overseas, export_overseas, import_overseas
 from app.services.pipeline import (
     backfill_wine_metadata_and_vintages,
     rescore_all_offers,
@@ -32,6 +35,15 @@ def main() -> None:
     p_enrich = sub.add_parser("enrich", help="Look up overseas prices for wines that still have none")
     p_enrich.add_argument("--batch", type=int, default=60, help="Wines per batch")
     p_enrich.add_argument("--rounds", type=int, default=1, help="Number of batches (0 = until done)")
+
+    p_oexp = sub.add_parser("overseas-export", help="Write overseas Vivino prices to a JSON file (overseas server)")
+    p_oexp.add_argument("--out", required=True)
+    p_oexp.add_argument("--merge", default=None, help="Previous export to keep entries from")
+    p_oimp = sub.add_parser("overseas-import", help="Apply an overseas price JSON file or URL")
+    p_oimp.add_argument("--file", default=None)
+    p_oimp.add_argument("--url", default=None, help="Default: OVERSEAS_PRICES_URL")
+    p_oimp.add_argument("--mark-enriched", action="store_true", help="Server side: skip wines already looked up")
+    sub.add_parser("sales", help="Refresh 도토리와인 mart/convenience-store wine promotions")
 
     p_serve = sub.add_parser("serve", help="Run FastAPI web server")
     p_serve.add_argument("--host", default=HOST)
@@ -66,6 +78,34 @@ def main() -> None:
             print(json.dumps(res, ensure_ascii=False))
             if res.get("status") != "ok" or (args.rounds and n >= args.rounds):
                 break
+    elif args.command == "overseas-export":
+        prev = None
+        if args.merge and Path(args.merge).is_file():
+            try:
+                prev = json.loads(Path(args.merge).read_text(encoding="utf-8"))
+            except ValueError:
+                prev = None
+        with get_conn() as conn:
+            payload = export_overseas(conn, prev)
+        Path(args.out).write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        print(f"Exported {payload['count']} wines ({payload['priced']} with an overseas price) to {args.out}")
+    elif args.command == "overseas-import":
+        if args.file:
+            path = Path(args.file)
+            payload = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+        else:
+            payload = asyncio.run(download_overseas(args.url))
+        if not payload:
+            print("No overseas price file to import.")
+            return
+        with get_conn() as conn:
+            res = import_overseas(conn, payload, mark_enriched=args.mark_enriched)
+        if res["priced"] and not args.mark_enriched:
+            rescore_all_offers(record_snapshot=False)
+        print(json.dumps(res, ensure_ascii=False))
+    elif args.command == "sales":
+        n = asyncio.run(sync_domestic_sales(get_conn))
+        print(f"Stored {n} domestic promotions.")
     elif args.command == "serve":
         uvicorn.run("app.main:app", host=args.host, port=args.port, reload=args.reload)
 
