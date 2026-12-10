@@ -74,6 +74,8 @@ CREATE TABLE IF NOT EXISTS wines (
     dotori_price_avg_krw INTEGER,
     enrich_attempts INTEGER NOT NULL DEFAULT 0,
     enrich_next_at TEXT,
+    domestic_ref_min_krw INTEGER,
+    domestic_ref_max_krw INTEGER,
     rp_score INTEGER,
     js_score INTEGER,
     ws_critic_score INTEGER,
@@ -157,6 +159,33 @@ CREATE TABLE IF NOT EXISTS domestic_price_reports (
 );
 
 CREATE INDEX IF NOT EXISTS idx_domestic_reports_wine ON domestic_price_reports(wine_id, created_at DESC);
+
+-- Automated domestic (Korean) shelf prices matched per wine: 비노봇, 데일리샷 (comparison only)
+CREATE TABLE IF NOT EXISTS domestic_market_prices (
+    wine_id INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    title TEXT,
+    price_krw INTEGER NOT NULL,
+    vintage INTEGER,
+    url TEXT,
+    store TEXT,
+    matched_at TEXT NOT NULL,
+    PRIMARY KEY (wine_id, source, item_id),
+    FOREIGN KEY(wine_id) REFERENCES wines(id) ON DELETE CASCADE
+);
+
+-- 비노봇 public price list, synced weekly and matched locally
+CREATE TABLE IF NOT EXISTS vinobot_catalog (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL,
+    eng_name TEXT,
+    producer TEXT,
+    price_krw INTEGER NOT NULL,
+    price_updated TEXT,
+    url TEXT,
+    synced_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS wishlist (
     offer_id INTEGER PRIMARY KEY,
@@ -255,6 +284,8 @@ WINE_MIGRATION_COLUMNS = [
     ("dotori_price_avg_krw", "INTEGER"),
     ("enrich_attempts", "INTEGER NOT NULL DEFAULT 0"),
     ("enrich_next_at", "TEXT"),
+    ("domestic_ref_min_krw", "INTEGER"),
+    ("domestic_ref_max_krw", "INTEGER"),
 ]
 
 OFFER_MIGRATION_COLUMNS = [

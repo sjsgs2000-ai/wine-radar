@@ -26,6 +26,7 @@ from app.config import (
 from app.database import get_conn, init_db
 from app.services.alerts import detect_and_record_alerts, dispatch_external_notifications
 from app.services.domestic_prices import recompute_domestic_reference
+from app.services.domestic_market import match_vinobot, store_market_prices, sync_vinobot_catalog, vinobot_sync_due
 from app.services.enrichment import adjust_vivino_price_usd, enrich_wine_record
 from app.services.fx import get_cached_fx_rates, refresh_fx_rates
 from app.services.geography import GeoMatch, geo_from_stored, merge_geo
@@ -561,7 +562,48 @@ def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> No
                     now_e,
                 ),
             )
+    if getattr(edata, "dailyshot_prices", None) is not None:
+        store_market_prices(conn, wine_id, "dailyshot", edata.dailyshot_prices)
+    refresh_vinobot_match(conn, wine_id)
     recompute_domestic_reference(conn, wine_id)
+
+
+def refresh_vinobot_match(conn: Any, wine_id: int) -> None:
+    """Match one wine against the locally synced 비노봇 price list."""
+    w = conn.execute(
+        "SELECT english_name, korean_name, producer, vintage FROM wines WHERE id = ?", (wine_id,)
+    ).fetchone()
+    if not w:
+        return
+    store_market_prices(
+        conn,
+        wine_id,
+        "vinobot",
+        match_vinobot(
+            conn,
+            english_name=w["english_name"],
+            korean_name=w["korean_name"],
+            producer=w["producer"],
+            vintage=w["vintage"],
+        ),
+    )
+
+
+async def sync_vinobot_if_due(force: bool = False) -> int:
+    """Weekly: download 비노봇's price list, then re-match every wine and refresh domestic prices."""
+    with get_conn() as conn:
+        if not force and not vinobot_sync_due(conn):
+            return 0
+    n = await sync_vinobot_catalog(get_conn)
+    if not n:
+        return 0
+    async with _pipeline_lock:  # don't rescore while a collection run is writing
+        with get_conn() as conn:
+            for (wid,) in conn.execute("SELECT id FROM wines").fetchall():
+                refresh_vinobot_match(conn, wid)
+                recompute_domestic_reference(conn, wid)
+        rescore_all_offers(record_snapshot=False)
+    return n
 
 
 @dataclass
@@ -737,8 +779,38 @@ def _delete_orphan_wines() -> int:
         return cur.rowcount or 0
 
 
+PRICE_SCHEMA_VERSION = "2"  # 2: vintage-aware Vivino price with flat-price filter + confidence
+
+
+def ensure_price_schema() -> int:
+    """Queue wines priced by an older overseas-price method for a fresh Vivino lookup.
+
+    The background backlog then recomputes them at its normal pace; until then the old
+    benchmark stays in place.
+    """
+    with get_conn() as conn:
+        row = conn.execute("SELECT value FROM app_meta WHERE key = 'price_schema_version'").fetchone()
+        if row and row["value"] == PRICE_SCHEMA_VERSION:
+            return 0
+        cur = conn.execute(
+            """
+            UPDATE wines SET enriched_at = NULL, enrich_attempts = 0, enrich_next_at = NULL
+            WHERE vivino_price_usd IS NOT NULL
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO app_meta (key, value) VALUES ('price_schema_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (PRICE_SCHEMA_VERSION,),
+        )
+        return cur.rowcount
+
+
 def ensure_geo_backfill() -> int:
     """Re-map every stored wine onto the canonical geography taxonomy once per schema version."""
+    ensure_price_schema()
     with get_conn() as conn:
         row = conn.execute("SELECT value FROM app_meta WHERE key = 'geo_schema_version'").fetchone()
     if row and row["value"] == GEO_SCHEMA_VERSION:
@@ -1008,6 +1080,7 @@ def rescore_all_offers(
 
             benchmark_krw: int | None = None
             benchmark_source: str | None = None
+            benchmark_conf: str | None = None
             peer_prices = prices_by_wine.get(r["wine_id"], [])
 
             # Overseas ex-tax benchmark priority: manual Wine-Searcher → multi-source fair
@@ -1022,6 +1095,7 @@ def rescore_all_offers(
             elif r["fair_price_krw"] and int(r["fair_price_krw"]) > 0:
                 benchmark_krw = int(r["fair_price_krw"])
                 benchmark_source = r["fair_price_source"] or "vivino_adjusted"
+                benchmark_conf = r["fair_price_confidence"]
             elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
                 adj_usd = adjust_vivino_price_usd(
                     float(r["vivino_price_usd"]), r["vivino_market_country"], r["country"]
@@ -1076,6 +1150,7 @@ def rescore_all_offers(
                 is_best_store_price=is_best,
                 is_label_damaged=bool(r["is_label_damaged"]),
                 in_stock=bool(r["in_stock"]),
+                benchmark_confidence=benchmark_conf,
             )
 
             conn.execute(

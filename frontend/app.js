@@ -88,6 +88,8 @@ function initTabs() {
         loadChanges();
       } else if (target === "vintages") {
         loadVintageHeat();
+      } else if (target === "domestic") {
+        $("#dom-search-q")?.focus();
       }
     });
   });
@@ -441,6 +443,82 @@ function initChangesControls() {
 }
 
 let vintageChartsCache = null;
+const CONF_LABEL = { high: "높음", medium: "보통", low: "낮음", single: "보통" };
+const DOM_SOURCE_LABEL = { vinobot: "비노봇", dailyshot: "데일리샷", dotori: "도토리와인" };
+
+function renderDomesticMarket(d) {
+  const rows = (d.domestic_market || []).map((m) => ({
+    src: DOM_SOURCE_LABEL[m.source] || m.source,
+    title: m.title,
+    vintage: m.vintage,
+    price: m.price_krw,
+    url: m.url,
+  }));
+  if (d.dotori_wine_id && d.domestic_price_min_krw) {
+    const span = d.domestic_price_max_krw && d.domestic_price_max_krw !== d.domestic_price_min_krw
+      ? ` · ${fmtKrw(d.domestic_price_min_krw)}~${fmtKrw(d.domestic_price_max_krw)}` : "";
+    rows.unshift({ src: "도토리와인", title: `실구매가 ${d.domestic_price_count || 0}건${span}`, vintage: null, price: d.domestic_price_min_krw, url: d.domestic_price_url });
+  }
+  if (!rows.length) {
+    return `<p class="small muted">자동으로 찾은 국내 판매가가 없습니다. 위의 데일리샷·비노봇·도토리와인 버튼이나 <strong>국내가 검색</strong> 탭에서 직접 찾아볼 수 있습니다.</p>`;
+  }
+  const lo = d.domestic_ref_min_krw, hi = d.domestic_ref_max_krw;
+  const span = lo && hi && hi !== lo ? `${fmtKrw(lo)} ~ ${fmtKrw(hi)}` : fmtKrw(lo);
+  const range = lo ? `<p class="small" style="margin:0 0 6px">국내가 ${hi && hi !== lo ? "범위" : ""} <strong>${span}</strong> · 비교 기준 ${fmtKrw(d.domestic_street_krw)} (${esc(d.domestic_price_source || "")})</p>` : "";
+  return `${range}<table class="simple-table dom-market"><thead><tr><th>출처</th><th>상품</th><th>빈티지</th><th class="num">가격</th></tr></thead><tbody>
+    ${rows
+      .map(
+        (r) => `<tr><td>${esc(r.src)}</td><td>${r.url ? `<a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)} ↗</a>` : esc(r.title)}</td><td>${r.vintage || "-"}</td><td class="num"><strong>${fmtKrw(r.price)}</strong></td></tr>`
+      )
+      .join("")}
+  </tbody></table>`;
+}
+
+function domSearchTable(title, items, note) {
+  if (!items.length) return `<div class="dom-col"><h4>${esc(title)}</h4><p class="small muted">결과 없음</p></div>`;
+  return `<div class="dom-col"><h4>${esc(title)} <span class="muted small">${items.length}건</span></h4>
+    ${note ? `<p class="small muted" style="margin:0 0 6px">${esc(note)}</p>` : ""}
+    <table class="simple-table"><tbody>
+    ${items
+      .map(
+        (it) => `<tr><td><a href="${esc(it.url)}" target="_blank" rel="noopener">${esc(it.title || it.eng_name || "")}</a>${it.eng_name && it.title ? `<div class="muted small">${esc(it.eng_name)}</div>` : ""}${it.price_min_krw ? `<div class="muted small">${fmtKrw(it.price_min_krw)} ~ ${fmtKrw(it.price_max_krw)} · ${it.count}건</div>` : ""}</td><td class="num"><strong>${fmtKrw(it.price_krw)}</strong></td></tr>`
+      )
+      .join("")}
+    </tbody></table></div>`;
+}
+
+function initDomesticSearch() {
+  const form = $("#dom-search-form");
+  if (!form) return;
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const q = $("#dom-search-q").value.trim();
+    if (q.length < 2) return;
+    const box = $("#dom-search-results");
+    box.innerHTML = `<div class="empty-state">국내 판매처에서 찾는 중…</div>`;
+    const enc = encodeURIComponent(q);
+    $("#dom-search-links").innerHTML = [
+      ["데일리샷", `https://dailyshot.co/m/search/result?q=${enc}`],
+      ["비노봇", `https://vino-bot.com/?s=${enc}`],
+      ["도토리와인", `https://idataground.com/search?q=${enc}`],
+      ["어쏨가이드", `https://asommguide.shop/search-results?q=${enc}`],
+      ["와인나라", `https://www.winenara.com/shop/product/product_lists?sh_keyword=${enc}`],
+      ["네이버", `https://search.naver.com/search.naver?query=${encodeURIComponent(q + " 와인 가격")}`],
+    ]
+      .map(([n, u]) => `<a class="btn btn-subtle" href="${esc(u)}" target="_blank" rel="noopener">${esc(n)}에서 보기 ↗</a>`)
+      .join("");
+    try {
+      const d = await api(`/api/domestic-search?q=${enc}`);
+      box.innerHTML =
+        domSearchTable("도토리와인 실구매가", d.dotori, "사용자가 마트·샵에서 산 가격의 평균") +
+        domSearchTable("비노봇 매장가", d.vinobot, "매장에서 확인된 최저가 (주 1회 갱신)") +
+        domSearchTable("데일리샷 판매가", d.dailyshot, "스마트오더 픽업가 (해외직구 상품 제외)");
+    } catch (err) {
+      box.innerHTML = `<div class="empty-state">검색 실패: ${esc(err.message)}</div>`;
+    }
+  });
+}
+
 async function loadVintageHeat() {
   if (!vintageChartsCache) vintageChartsCache = (await api("/api/vintage-charts")).charts;
   $("#vintage-heat").innerHTML = WRCharts.vintageHeatTable(vintageChartsCache, { from: 1995, to: 2024 });
@@ -558,16 +636,18 @@ async function openWineModal(offerId) {
               ${
                 d.savings_vs_domestic_krw > 0
                   ? `국내 평균 대비 ${fmtKrw(d.savings_vs_domestic_krw)} 절약`
-                  : d.domestic_price_min_krw
-                  ? `국내 최저 ${fmtKrw(d.domestic_price_min_krw)} ~ 최고 ${fmtKrw(d.domestic_price_max_krw || d.domestic_street_krw)}`
-                  : "아래에서 도토리·어쏨 실구매가 제보"
+                  : d.domestic_ref_min_krw
+                  ? (d.domestic_ref_max_krw && d.domestic_ref_max_krw !== d.domestic_ref_min_krw
+                    ? `국내 ${fmtKrw(d.domestic_ref_min_krw)} ~ ${fmtKrw(d.domestic_ref_max_krw)}`
+                    : `국내 판매가 ${fmtKrw(d.domestic_ref_min_krw)}`)
+                  : "아래에서 국내가 검색·제보"
               }
             </span>
           </div>
           <div class="pc-col">
             <span class="pc-label">${esc(d.vivino_price_basis || "비비노 전빈티지 중앙값")}</span>
             <span class="pc-val">${d.benchmark_krw ? fmtKrw(d.benchmark_krw) : "미매칭"}</span>
-            <span class="pc-sub">${d.vivino_price_usd ? `$${d.vivino_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}</span>
+            <span class="pc-sub">${d.vivino_price_usd ? `$${d.vivino_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}${d.price_confidence ? ` · 신뢰도 ${CONF_LABEL[d.price_confidence] || d.price_confidence}` : ""}</span>
           </div>
         </div>
 
@@ -577,8 +657,10 @@ async function openWineModal(offerId) {
           <a class="btn btn-subtle" href="${esc(d.vivino_search_url)}" target="_blank" rel="noopener">비비노 ↗</a>
           <a class="btn btn-subtle" href="${esc(d.winesearcher_url)}" target="_blank" rel="noopener">와인서처(해외) ↗</a>
           <a class="btn btn-subtle" href="${esc(domLinks.dotori_url || "#")}" target="_blank" rel="noopener">도토리와인 ↗</a>
-          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드에서 검색 ↗</a>
-          ${d.idealwine_url ? `<a class="btn btn-subtle" href="${esc(d.idealwine_url)}" target="_blank" rel="noopener" title="프랑스 iDealwine 판매가 확인 (자동 수집은 iDealwine 약관상 하지 않습니다)">iDealwine에서 검색 ↗</a>` : ""}
+          <a class="btn btn-subtle" href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.dailyshot_url || "https://dailyshot.co/")}" target="_blank" rel="noopener">데일리샷 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.vinobot_url || "https://vino-bot.com/")}" target="_blank" rel="noopener">비노봇 ↗</a>
+          <a class="btn btn-subtle" href="${esc(domLinks.naver_url || "https://search.naver.com/")}" target="_blank" rel="noopener">네이버 ↗</a>
         </div>
       </div>
     </div>
@@ -664,8 +746,9 @@ async function openWineModal(offerId) {
 
     <!-- Domestic Price Sightings (Dotori / Asommguide Style) -->
     <div class="modal-section">
-      <h4>🇰🇷 국내 실구매가 비교 · 직접 입력 (어쏨가이드·마트/샵)</h4>
-      <p class="small muted" style="margin:0 0 8px">국내가는 비교용입니다. 입력값이 있으면 입력값(최근 10건 중앙값)을, 없으면 도토리와인 평균을 씁니다. 와인21 가격은 쓰지 않습니다.
+      <h4>🇰🇷 국내 판매가 비교 · 직접 입력</h4>
+      ${renderDomesticMarket(d)}
+      <p class="small muted" style="margin:0 0 8px">국내가는 비교용입니다. 직접 입력한 값이 있으면 그 값(최근 10건 중앙값)을, 없으면 도토리와인·비노봇·데일리샷 가격의 중앙값을 씁니다. 와인21 가격은 쓰지 않습니다.
         <a href="${esc(domLinks.asommguide_url || "https://asommguide.shop/")}" target="_blank" rel="noopener">어쏨가이드에서 이 와인 검색 ↗</a></p>
       <form id="domestic-report-form" class="form-row" style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px">
         <select id="dom-channel" style="flex:1 1 150px">
@@ -1027,6 +1110,7 @@ async function bootstrap() {
   initTabs();
   initEvents();
   initChangesControls();
+  initDomesticSearch();
   await Promise.all([loadSummary(), loadRegions()]);
   await loadRecommendations();
   loadDealStrip();

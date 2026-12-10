@@ -263,7 +263,7 @@ def test_offer_detail_has_history_and_vintage_compare(fake_world):
     assert d["vintage_compare"]["chart"]["key"] == "california_red"
     assert [v["vintage"] for v in d["vintage_compare"]["vintages"]] == [2018, 2019]
     assert {s["store_code"] for s in d["wine_price_history"]} == {"wcellar", "townwine"}
-    assert d["idealwine_url"].startswith("https://www.idealwine.com/fr/acheter-du-vin/recherche-")
+    assert "idealwine_url" not in d
 
     charts = client.get("/api/vintage-charts").json()["charts"]
     assert len(charts) >= 10 and all(c["points"] for c in charts)

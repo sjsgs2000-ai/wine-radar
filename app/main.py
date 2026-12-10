@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
 import ipaddress
 import json
 import logging
 import re
 from typing import Any
-from urllib.parse import quote, quote_plus
+from urllib.parse import quote_plus
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
@@ -49,6 +49,7 @@ from app.services.alerts import (
     save_alert_settings,
 )
 from app.services.domestic_prices import build_domestic_reference_links, recompute_domestic_reference
+from app.services.domestic_market import search_domestic_sources
 from app.services.enrichment import enrich_wine_record
 from app.services.fx import get_cached_fx_rates, get_fx_metadata, refresh_fx_rates
 from app.services.geography import country_order, geo_labels
@@ -61,6 +62,7 @@ from app.services.pipeline import (
     run_enrichment_backlog,
     rescore_all_offers,
     run_collection_pipeline,
+    sync_vinobot_if_due,
 )
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
@@ -88,6 +90,7 @@ WINE_SELECT_COLS = """
     w.domestic_price_krw, w.domestic_street_krw,
     w.domestic_price_min_krw, w.domestic_price_max_krw, w.domestic_price_count, w.dotori_wine_id,
     w.domestic_price_source, w.domestic_price_url, w.domestic_updated_at,
+    w.domestic_ref_min_krw, w.domestic_ref_max_krw,
     w.rp_score, w.js_score, w.ws_critic_score, w.we_score
 """
 
@@ -143,6 +146,16 @@ async def _scheduled_enrichment_backlog_job() -> None:
         logger.warning("Enrichment backlog failed: %s", exc)
 
 
+async def _scheduled_vinobot_job() -> None:
+    """Refresh the 비노봇 domestic price list when it is a week old (checked every 6 hours)."""
+    try:
+        n = await sync_vinobot_if_due()
+        if n:
+            logger.info("비노봇 price list synced: %d wines", n)
+    except Exception as exc:
+        logger.warning("비노봇 sync failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -172,6 +185,15 @@ async def lifespan(_app: FastAPI):
             replace_existing=True,
             max_instances=1,
             coalesce=True,
+        )
+        scheduler.add_job(
+            _scheduled_vinobot_job,
+            IntervalTrigger(hours=6, timezone=KST),
+            id="vinobot_sync",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
         )
         scheduler.start()
         logger.info(
@@ -283,13 +305,6 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
     )
     d.update(geo_labels(d.get("country"), d.get("region"), d.get("sub_region")))
     d["has_domestic_price"] = bool(d.get("domestic_street_krw"))
-    # iDealwine (France) search link. Its terms prohibit bulk extraction, so WineRadar does not
-    # collect its catalogue; the user opens the search for one wine instead.
-    _idw_q = re.sub(r"[가-힣]+|\b(19|20)\d{2}\b", " ", d.get("english_name") or "").strip()
-    _idw_q = re.sub(r"\s+", " ", _idw_q)
-    d["idealwine_url"] = (
-        f"https://www.idealwine.com/fr/acheter-du-vin/recherche-{quote(_idw_q)}" if len(_idw_q) >= 3 else None
-    )
     # Without an overseas benchmark the price pillar is provisional (see recommender)
     d["price_verified"] = bool(d.get("benchmark_krw"))
     if not d.get("vivino_url"):
@@ -318,6 +333,10 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
                 d[target_key] = [] if target_key == "aroma_tags" else None
         else:
             d[target_key] = [] if target_key == "aroma_tags" else None
+
+    # How far the overseas benchmark can be trusted (high | medium | low), set by the scorer
+    sb = d.get("score_breakdown") if isinstance(d.get("score_breakdown"), dict) else {}
+    d["price_confidence"] = sb.get("price_confidence") if d["price_verified"] else None
 
     d["in_stock"] = bool(d.get("in_stock"))
     d["is_nv"] = bool(d.get("is_nv"))
@@ -709,6 +728,17 @@ def get_offer_detail(offer_id: int) -> dict[str, Any]:
         offer["vintage_compare"] = _vintage_compare(conn, offer)
     offer["other_stores"] = peer_list
     offer["domestic_reports"] = [dict(dr) for dr in dom_reports]
+    with get_conn() as conn:
+        offer["domestic_market"] = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT source, title, price_krw, vintage, url, store, matched_at
+                FROM domestic_market_prices WHERE wine_id = ? ORDER BY price_krw
+                """,
+                (offer["wine_id"],),
+            ).fetchall()
+        ]
     return offer
 
 
@@ -813,6 +843,12 @@ def _vintage_compare(conn: Any, offer: dict[str, Any]) -> dict[str, Any]:
             key=lambda x: (x["vintage"] or 0),
         )
     return {"chart": chart, "vintages": siblings, "current_vintage": offer.get("vintage")}
+
+
+@app.get("/api/domestic-search")
+async def domestic_search(q: str = Query(..., min_length=2, max_length=80)) -> dict[str, Any]:
+    """Look a wine up by name in Korean domestic price sources (도토리와인 · 비노봇 · 데일리샷)."""
+    return await search_domestic_sources(get_conn, q)
 
 
 @app.get("/api/vintage-charts")

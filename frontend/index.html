@@ -21,6 +21,7 @@
         <button class="nav-tab active" data-tab="deals" role="tab">추천 와인</button>
         <button class="nav-tab" data-tab="changes" role="tab">가격 변동</button>
         <button class="nav-tab" data-tab="vintages" role="tab">빈티지 차트</button>
+        <button class="nav-tab" data-tab="domestic" role="tab">국내가 검색</button>
         <button class="nav-tab" data-tab="alerts" role="tab">
           실시간 알림 <span class="nav-badge hidden" id="nav-alert-badge">0</span>
         </button>
@@ -225,6 +226,22 @@
         </div>
       </div>
       <div class="panel-card" id="vintage-heat"></div>
+    </section>
+
+    <!-- TAB: Domestic price search -->
+    <section class="tab-panel" id="panel-domestic">
+      <div class="section-head">
+        <div>
+          <h2>국내 판매가 검색</h2>
+          <p class="muted">와인 이름(한글 또는 영문)으로 국내 마트·와인샵 가격을 한 번에 찾습니다. 도토리와인 실구매가, 비노봇 매장가, 데일리샷 판매가를 나란히 보여주며, 모두 비교용 참고값입니다.</p>
+        </div>
+      </div>
+      <form id="dom-search-form" class="dom-search">
+        <input type="search" id="dom-search-q" placeholder="예: 오퍼스 원, Pontet Canet, 클라우디 베이" aria-label="와인 이름" required minlength="2" />
+        <button type="submit" class="btn btn-primary">검색</button>
+      </form>
+      <div id="dom-search-links" class="ext-links-row"></div>
+      <div id="dom-search-results" class="dom-results"></div>
     </section>
 
     <!-- TAB 2: Real-Time Alerts -->

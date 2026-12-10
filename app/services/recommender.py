@@ -13,6 +13,8 @@ Transparent 4-pillar breakdown (100점 만점):
      중립 22점 쪽으로 60%만 반영(최대 약 39점) → 국내가만 있는 와인이 해외가 확인된
      와인보다 유리해지지 않음. 둘 다 없으면 중립 22점.
      (상점 세일은 보너스 항목에서 한 번만 반영)
+   - 해외가 신뢰도: 비비노 빈티지 시세가 서로 맞으면 그대로, 보통이면 90%, 낮으면 65%만
+     반영(중립 22점 쪽으로 당김). 해외가가 국내가의 90%를 넘으면 잘못 잡힌 값으로 보고 '낮음'.
 2. 비비노 평가 (최대 25점)
    - 평점 + 리뷰 수 베이지안 보정(리뷰 적은 과대평가 방지)
 3. 빈티지 차트 평가 (최대 15점)
@@ -41,6 +43,12 @@ DOMESTIC_TO_OVERSEAS = 1.9
 NEUTRAL_PRICE_PTS = 22.0
 # How much of an estimate-based price score is kept (the rest is pulled back to neutral)
 ESTIMATE_WEIGHT = 0.6
+# How much of the price score is kept for each overseas-benchmark confidence level
+# (see enrichment._compute_robust_all_vintage_usd). Manual Wine-Searcher entries have none.
+CONFIDENCE_WEIGHT = {"high": 1.0, "medium": 0.9, "single": 0.9, "low": 0.65}
+# Korean retail is normally ~1.9x the overseas ex-tax price. A benchmark above 90% of the
+# domestic price is implausible (wrong match, flat seller price) and is down-weighted.
+IMPLAUSIBLE_VS_DOMESTIC = 0.9
 
 
 def _ratio_points(ratio: float) -> float:
@@ -70,6 +78,7 @@ class RecommendationResult:
     bonus_detail: dict[str, Any]
     reason: str
     provisional: bool = False  # no overseas benchmark yet: price pillar is an estimate
+    price_confidence: str | None = None  # high | medium | low for the overseas benchmark
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -80,6 +89,7 @@ def _score_price_value(
     benchmark_krw: int | None,
     domestic_krw: int | None = None,
     discount_pct: float = 0.0,
+    benchmark_confidence: str | None = None,
 ) -> tuple[float, float | None, int | None, int | None, str]:
     """Return (score_0_to_50, ws_ratio, savings_vs_import, savings_vs_domestic, note)."""
     savings_domestic = (domestic_krw - landed_krw) if (domestic_krw and domestic_krw > 0 and landed_krw > 0) else None
@@ -120,6 +130,16 @@ def _score_price_value(
         note = f"해외 평균가 대비 {ratio:.2f}배 (시세 대비 다소 높음)"
     else:
         note = f"해외 평균가 대비 {ratio:.2f}배 (가격 메리트 낮음)"
+
+    conf = benchmark_confidence
+    if domestic_krw and domestic_krw > 0 and benchmark_krw > domestic_krw * IMPLAUSIBLE_VS_DOMESTIC:
+        conf = "low"
+        note += " · 해외가가 국내가에 가깝게 잡혀 신뢰도 낮음"
+    weight = CONFIDENCE_WEIGHT.get(conf or "", 1.0)
+    if weight < 1.0:
+        pts = NEUTRAL_PRICE_PTS + (pts - NEUTRAL_PRICE_PTS) * weight
+        if conf == "low" and "신뢰도 낮음" not in note:
+            note += " · 해외가 시세 편차 커서 신뢰도 낮음"
 
     # Domestic price verification boost (up to +3 pts within 50 cap when significantly cheaper than KR domestic)
     if savings_domestic is not None and domestic_krw and domestic_krw > 0:
@@ -256,10 +276,12 @@ def evaluate_offer(
     is_best_store_price: bool = False,
     is_label_damaged: bool = False,
     in_stock: bool = True,
+    benchmark_confidence: str | None = None,
 ) -> RecommendationResult:
     """Calculate overall 0-100 Buy Score and grade (S/A/B/C)."""
     price_pts, ws_ratio, savings, savings_dom, price_note = _score_price_value(
-        landed_krw, benchmark_krw, domestic_krw=domestic_krw, discount_pct=discount_pct
+        landed_krw, benchmark_krw, domestic_krw=domestic_krw, discount_pct=discount_pct,
+        benchmark_confidence=benchmark_confidence,
     )
     vivino_pts, vivino_note = _score_vivino(vivino_rating, vivino_ratings_count)
     vint_pts, vint_note = _score_vintage_chart(
@@ -306,4 +328,11 @@ def evaluate_offer(
         bonus_detail=bonus_detail,
         reason=" · ".join(reason_parts),
         provisional=not (benchmark_krw and benchmark_krw > 0),
+        price_confidence=(
+            None
+            if not (benchmark_krw and benchmark_krw > 0)
+            else "low"
+            if "신뢰도 낮음" in price_note
+            else benchmark_confidence
+        ),
     )
