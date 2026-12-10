@@ -1072,3 +1072,38 @@ table.simple-table th { color: var(--text-muted); font-weight: 600; }
 table.dom-market { width: 100%; margin-bottom: 8px; }
 table.dom-market th, table.dom-market td:first-child, table.dom-market td:nth-child(3) { white-space: nowrap; }
 table.dom-market td:nth-child(2) { word-break: keep-all; }
+
+/* ---------- Mode switch: 와인직구 / 국내와인구매 ---------- */
+.mode-switch {
+  display: inline-flex; gap: 4px; padding: 4px; border-radius: 12px;
+  background: var(--text-primary);
+}
+.mode-btn {
+  border: none; background: transparent; color: #d8cfcb; cursor: pointer;
+  font-size: 14px; font-weight: 700; padding: 8px 16px; border-radius: 9px;
+  transition: all 0.15s ease;
+}
+.mode-btn.active { background: #fff; color: var(--burgundy); }
+.mode-btn:not(.active):hover { color: #fff; }
+
+/* ---------- 이달의 할인 (국내 마트·편의점 행사) ---------- */
+.sales-strip-card { text-decoration: none; padding-top: 40px; }
+.sales-strip-grade {
+  position: absolute; top: 10px; right: 10px; width: 24px; height: 24px; border-radius: 50%;
+  display: grid; place-items: center; font-size: 11.5px; font-weight: 800; color: #fff;
+}
+.sales-card .card-media { height: 120px; }
+.sales-card .card-price-sub s { color: var(--text-muted); }
+.sales-reasons { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.sales-reasons span {
+  font-size: 11.5px; font-weight: 600; padding: 2px 7px; border-radius: 5px;
+  background: #eef6f1; color: var(--emerald);
+}
+.sales-direct {
+  margin-top: 6px; align-self: flex-start; border: 1px dashed var(--border-strong); background: #fff;
+  color: var(--text-secondary); font-size: 12px; font-weight: 600; padding: 4px 8px; border-radius: 6px; cursor: pointer;
+}
+.sales-direct.cheaper { border-color: var(--burgundy); color: var(--burgundy); }
+.card-buttons.single { grid-template-columns: 1fr; }
+.sales-source { margin-top: 18px; text-align: center; }
+#sales-marts { flex-wrap: wrap; }

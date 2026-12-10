@@ -21,7 +21,7 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from app.config import USER_AGENT
+from app.config import ENRICH_SKIP_DOMESTIC, USER_AGENT
 from app.services.geography import GeoMatch, canonicalize_external, merge_geo
 from app.services.domestic_market import fetch_dailyshot_prices
 from app.services.domestic_prices import (
@@ -671,10 +671,17 @@ async def enrich_wine_record(
         client, english_name=english_name, korean_name=korean_name, producer=producer, vintage=vintage
     )
 
-    (viv_data, viv_quote), dotori_info, w21_meta, dailyshot = await asyncio.gather(
-        viv_task, dotori_task, w21_tasting_task, dailyshot_task
-    )
-    combined.dailyshot_prices = dailyshot
+    if ENRICH_SKIP_DOMESTIC:
+        # Overseas server: Korean sites are slow or blocked from abroad and not needed there
+        for t in (dotori_task, w21_tasting_task, dailyshot_task):
+            t.close()
+        viv_data, viv_quote = await viv_task
+        dotori_info, w21_meta, dailyshot = None, None, None
+    else:
+        (viv_data, viv_quote), dotori_info, w21_meta, dailyshot = await asyncio.gather(
+            viv_task, dotori_task, w21_tasting_task, dailyshot_task
+        )
+        combined.dailyshot_prices = dailyshot
 
     if not viv_data.vivino_price_usd and dotori_info and dotori_info.english_name:
         viv_data2, viv_quote2 = await fetch_vivino_enrichment(

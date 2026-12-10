@@ -72,14 +72,28 @@ async function api(url, opts = {}, _retried = false) {
   return res.json();
 }
 
-/* ---------- Navigation Tabs ---------- */
+/* ---------- Mode (와인직구 / 국내와인구매) + Navigation Tabs ---------- */
+const MODE_KEY = "wineradar_mode";
+
+function setMode(mode, { openFirst = true } = {}) {
+  $$(".mode-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
+  $$(".nav-tab").forEach((b) => b.classList.toggle("hidden", b.dataset.mode !== mode));
+  $$("[data-mode-only]").forEach((el) => el.classList.toggle("hidden", el.dataset.modeOnly !== mode));
+  document.body.dataset.mode = mode;
+  localStorage.setItem(MODE_KEY, mode);
+  if (openFirst) $(`.nav-tab[data-mode="${mode}"]`)?.click();
+}
+
 function initTabs() {
+  $$(".mode-btn").forEach((btn) => btn.addEventListener("click", () => setMode(btn.dataset.mode)));
   $$(".nav-tab").forEach((btn) => {
     btn.addEventListener("click", () => {
       const target = btn.dataset.tab;
       $$(".nav-tab").forEach((b) => b.classList.toggle("active", b === btn));
       $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `panel-${target}`));
-      if (target === "alerts") {
+      if (target === "sales") {
+        loadSales();
+      } else if (target === "alerts") {
         loadAlerts();
         loadAlertSettings();
       } else if (target === "stores") {
@@ -384,13 +398,20 @@ async function loadBacklogNote() {
   try {
     const h = await api("/api/health");
     const b = h.enrichment_backlog || {};
+    const os = h.overseas_sync;
     const el = $("#backlog-note");
-    if (b.never > 0) {
-      el.innerHTML = `🔎 해외 평균가(비비노) 조회 중: <b>${b.never.toLocaleString()}병</b> 남음 · 몇 분마다 자동으로 이어서 조회합니다. 조회 전 와인의 점수는 <b>잠정</b>으로 표시되며, 국내가만 있는 와인이 해외가가 확인된 와인보다 높게 나오지 않도록 맞춰 두었습니다.`;
-      el.classList.remove("hidden");
+    const parts = [];
+    if (os && os.at) {
+      const when = new Date(os.generated_at || os.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+      parts.push(`🌐 해외 서버에서 수집한 비비노 해외가 <b>${Number(os.matched || 0).toLocaleString()}병</b> 반영 (${when} 기준)`);
     } else {
-      el.classList.add("hidden");
+      parts.push(`🌐 한국 IP에서는 비비노가 국내 판매가(세금 포함)만 보여줘서, 해외가는 <b>해외 서버(GitHub Actions)</b>가 매일 수집한 값을 받아 씁니다. 아직 받은 해외가가 없습니다.`);
     }
+    if (b.no_price + b.never > 0) {
+      parts.push(`해외가 없는 와인 <b>${(b.no_price + b.never).toLocaleString()}병</b>은 <b>잠정</b> 점수로 표시합니다.`);
+    }
+    el.innerHTML = parts.join(" · ");
+    el.classList.remove("hidden");
   } catch (err) {
     /* ignore */
   }
@@ -1106,11 +1127,208 @@ function initEvents() {
   });
 }
 
+/* ---------- 국내와인구매: 이달의 할인 (도토리와인 마트·편의점 행사) ---------- */
+const salesState = { month: "", mart: "", sort: "score", maxPrice: "", q: "", data: null, loaded: false };
+
+function fmtDate(s) {
+  if (!s) return "";
+  const [, m, d] = s.split("-");
+  return `${Number(m)}/${Number(d)}`;
+}
+
+function daysLeft(to) {
+  if (!to) return null;
+  const end = new Date(`${to}T23:59:59+09:00`);
+  return Math.ceil((end - Date.now()) / 86400000);
+}
+
+function salesFlags(it) {
+  const f = [];
+  if (it.discount_pct >= 5) f.push(`<span class="flag flag-sale">-${Math.round(it.discount_pct)}%</span>`);
+  if (it.market_min_krw && it.sale_price_krw <= it.market_min_krw) f.push(`<span class="flag flag-low">🏆 최저가</span>`);
+  const left = daysLeft(it.to_date);
+  if (left !== null && left >= 0 && left <= 3) f.push(`<span class="flag flag-soldout">D-${left}</span>`);
+  return f.join("");
+}
+
+function salesBottle() {
+  return `<div class="card-bottle"><svg class="bottle-outline" viewBox="0 0 40 120" aria-hidden="true"><path d="M16 4h8v26c0 6 8 10 8 22v60c0 2-2 4-4 4H12c-2 0-4-2-4-4V52c0-12 8-16 8-22z" fill="none" stroke="currentColor" stroke-width="1.2" stroke-dasharray="2 2"/></svg></div>`;
+}
+
+function renderSalesStripCard(it) {
+  return `<a class="strip-card sales-strip-card" href="${esc(it.dotori_url)}" target="_blank" rel="noopener">
+    <div class="strip-flags">${salesFlags(it)}</div>
+    <div class="sales-strip-grade grade-${esc(it.deal_grade)}">${esc(it.deal_grade)}</div>
+    <div class="card-store">${esc(it.mart_name)}</div>
+    <div class="strip-title">${esc(it.wine_name)}</div>
+    <div class="chip-row">${it.country ? `<span class="chip chip-vintage">${esc(it.country)}</span>` : ""}${it.vivino_rating ? `<span class="chip chip-viv">★ ${Number(it.vivino_rating).toFixed(1)}</span>` : ""}</div>
+    <div class="strip-price">${it.normal_price_krw && it.normal_price_krw > it.sale_price_krw ? `<s>${fmtKrw(it.normal_price_krw)}</s>` : ""}<strong>${fmtKrw(it.sale_price_krw)}</strong></div>
+  </a>`;
+}
+
+function renderSalesCard(it) {
+  const range =
+    it.market_min_krw && it.market_max_krw
+      ? `${fmtShortKrw(it.market_min_krw)} ~ ${fmtShortKrw(it.market_max_krw)}`
+      : "";
+  const vsMkt =
+    it.vs_market_pct != null
+      ? `<span class="cmp ${it.vs_market_pct > 0 ? "cmp-good" : ""}">평소 구매가(${fmtShortKrw(it.market_avg_krw)}) 대비 <b>${it.vs_market_pct > 0 ? "▼" : "▲"} ${Math.abs(it.vs_market_pct).toFixed(0)}%</b></span>`
+      : `<span class="cmp cmp-wait">평소 구매가 정보 없음</span>`;
+  const direct = it.direct_import_krw
+    ? `<button class="sales-direct ${it.direct_import_krw < it.sale_price_krw ? "cheaper" : ""}" data-open="${it.direct_import_offer_id}">✈️ 직구 최저 ${fmtKrw(it.direct_import_krw)} ›</button>`
+    : "";
+  const period = it.from_date || it.to_date ? `${fmtDate(it.from_date)} ~ ${fmtDate(it.to_date)}` : "기간 미상";
+  return `
+    <article class="wine-card v4 sales-card ${it.is_active ? "" : "sold-out"}">
+      <div class="card-media">
+        ${salesBottle()}
+        <div class="card-flags">${salesFlags(it)}</div>
+        <span class="card-grade grade-${esc(it.deal_grade)}" title="국내 구매 추천 등급">${esc(it.deal_grade)}</span>
+      </div>
+      <div class="card-body">
+        <div class="card-store">${esc(it.mart_name)} <span>· 행사 ${esc(period)}</span></div>
+        <h3 class="card-title">${esc(it.wine_name)}</h3>
+        ${it.wine_name_eng ? `<div class="card-sub">${esc(it.wine_name_eng)}</div>` : ""}
+        <div class="chip-row">
+          ${it.country ? `<span class="chip chip-vintage">${esc(it.country)}</span>` : ""}
+          ${it.grape ? `<span class="chip">${esc(it.grape)}</span>` : ""}
+          ${it.vivino_rating ? `<span class="chip chip-viv">★ ${Number(it.vivino_rating).toFixed(1)}</span>` : ""}
+        </div>
+        <div class="card-geo">${esc([it.region, it.winery].filter(Boolean).join(" · ") || "산지 미확인")}</div>
+        <div class="card-price-row">
+          <strong class="card-price">${fmtKrw(it.sale_price_krw)}</strong>
+          <span class="card-score" title="국내 구매 추천 점수 (100점)">${Number(it.deal_score).toFixed(1)}점</span>
+        </div>
+        <div class="card-price-sub">${it.normal_price_krw ? `정상가 <s>${fmtKrw(it.normal_price_krw)}</s>` : ""}${range ? ` · 실구매 ${range}` : ""}</div>
+        <div class="card-cmp">${vsMkt}</div>
+        ${it.reasons?.length ? `<div class="sales-reasons">${it.reasons.map((r) => `<span>${esc(r)}</span>`).join("")}</div>` : ""}
+        ${direct}
+      </div>
+      <div class="card-buttons single">
+        <a class="btn-solid" href="${esc(it.dotori_url)}" target="_blank" rel="noopener">도토리와인에서 보기</a>
+      </div>
+    </article>`;
+}
+
+function salesFiltered() {
+  const items = salesState.data?.items || [];
+  const q = salesState.q.trim().toLowerCase();
+  if (!q) return items;
+  return items.filter((it) =>
+    [it.wine_name, it.wine_name_eng, it.winery, it.grape, it.country, it.region, it.mart_name]
+      .filter(Boolean)
+      .some((v) => v.toLowerCase().includes(q))
+  );
+}
+
+function renderSales() {
+  const data = salesState.data;
+  if (!data) return;
+  const items = salesFiltered();
+  $("#sales-count").innerHTML = items.length
+    ? `<b>${items.length.toLocaleString()}개</b> 할인 와인 · 마트 ${data.marts.length}곳`
+    : "";
+  $("#sales-grid").innerHTML = items.length
+    ? items.map(renderSalesCard).join("")
+    : `<div class="empty-state">${data.total ? "검색 조건에 맞는 와인이 없습니다." : "진행 중인 할인 행사를 아직 불러오지 못했습니다. 오른쪽 위 새로고침을 눌러 보세요."}</div>`;
+  $$("#sales-grid [data-open]").forEach((b) =>
+    b.addEventListener("click", () => openWineModal(Number(b.dataset.open)))
+  );
+
+  const top = [...(data.items || [])].filter((x) => x.is_active).sort((a, b) => b.deal_score - a.deal_score).slice(0, 12);
+  $("#sales-top-row").innerHTML = top.length ? top.map(renderSalesStripCard).join("") : `<p class="muted">추천할 행사가 아직 없습니다.</p>`;
+  const monthLbl = salesState.month ? `${Number(salesState.month.slice(5))}월` : "이달의";
+  $("#sales-top-title").textContent = `${monthLbl} 국내 구매 추천`;
+
+  $("#sales-marts").innerHTML = [
+    `<button class="pill-btn ${salesState.mart ? "" : "active"}" data-mart="">전체 (${data.total})</button>`,
+    ...data.marts.map(
+      (m) => `<button class="pill-btn ${salesState.mart === m.name ? "active" : ""}" data-mart="${esc(m.name)}">${esc(m.name)} (${m.count})</button>`
+    ),
+  ].join("");
+  $$("#sales-marts [data-mart]").forEach((b) =>
+    b.addEventListener("click", () => {
+      salesState.mart = b.dataset.mart;
+      loadSales(true);
+    })
+  );
+
+  const sel = $("#sales-month");
+  const cur = sel.value;
+  sel.innerHTML = `<option value="">진행 중인 행사</option>${(data.months || [])
+    .map((m) => `<option value="${m}">${m.slice(0, 4)}년 ${Number(m.slice(5))}월 행사</option>`)
+    .join("")}`;
+  sel.value = cur;
+  $("#sales-synced").textContent = data.synced_at
+    ? `도토리와인 기준 · ${new Date(data.synced_at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 갱신`
+    : "";
+}
+
+async function loadSales(force = false) {
+  if (salesState.loaded && !force) return renderSales();
+  const qs = new URLSearchParams({ sort: salesState.sort });
+  if (salesState.month) qs.set("month", salesState.month);
+  if (salesState.mart) qs.set("mart", salesState.mart);
+  if (salesState.maxPrice) qs.set("max_price", salesState.maxPrice);
+  try {
+    // A fresh install has no promotions yet: fetch them once on first open
+    let data = await api(`/api/domestic/sales?${qs}`);
+    if (!data.synced_at && !salesState.loaded) {
+      $("#sales-count").textContent = "도토리와인에서 행사 목록을 가져오는 중…";
+      await api("/api/domestic/sales/refresh", { method: "POST" });
+      data = await api(`/api/domestic/sales?${qs}`);
+    }
+    salesState.data = data;
+    salesState.loaded = true;
+    renderSales();
+  } catch (err) {
+    $("#sales-count").textContent = `불러오기 실패: ${err.message}`;
+  }
+}
+
+function initSalesControls() {
+  $("#sales-month").addEventListener("change", (e) => {
+    salesState.month = e.target.value;
+    loadSales(true);
+  });
+  $("#sales-sort").addEventListener("change", (e) => {
+    salesState.sort = e.target.value;
+    loadSales(true);
+  });
+  $("#sales-max-price").addEventListener("change", (e) => {
+    salesState.maxPrice = e.target.value;
+    loadSales(true);
+  });
+  let t;
+  $("#sales-q").addEventListener("input", (e) => {
+    clearTimeout(t);
+    t = setTimeout(() => {
+      salesState.q = e.target.value;
+      renderSales();
+    }, 200);
+  });
+  $("#btn-sales-refresh").addEventListener("click", async () => {
+    showToast("도토리와인에서 할인 행사를 다시 가져옵니다…");
+    try {
+      const r = await api("/api/domestic/sales/refresh", { method: "POST" });
+      showToast(`할인 행사 ${r.stored}건을 갱신했습니다.`);
+      loadSales(true);
+    } catch (err) {
+      showToast(`갱신 실패: ${err.message}`);
+    }
+  });
+}
+
 async function bootstrap() {
   initTabs();
   initEvents();
   initChangesControls();
   initDomesticSearch();
+  initSalesControls();
+  const savedMode = localStorage.getItem(MODE_KEY);
+  if (savedMode === "domestic") setMode("domestic");
+  else setMode("direct", { openFirst: false });
   await Promise.all([loadSummary(), loadRegions()]);
   await loadRecommendations();
   loadDealStrip();

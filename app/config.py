@@ -26,6 +26,16 @@ ENRICH_INTERVAL_MINUTES = int(os.getenv("ENRICH_INTERVAL_MINUTES", "5"))
 ENRICH_CONCURRENCY = int(os.getenv("ENRICH_CONCURRENCY", "3"))
 DEFAULT_CARD_FEE_RATE = float(os.getenv("DEFAULT_CARD_FEE_RATE", "0.01"))
 
+# Overseas Vivino prices collected outside Korea by the GitHub Actions job
+# (.github/workflows/overseas-prices.yml). Empty = don't download.
+OVERSEAS_PRICES_URL = os.getenv(
+    "OVERSEAS_PRICES_URL",
+    "https://raw.githubusercontent.com/sjsgs2000-ai/wine-radar/overseas-data/overseas_prices.json",
+).strip()
+OVERSEAS_SYNC_HOURS = int(os.getenv("OVERSEAS_SYNC_HOURS", "6"))
+# Server-side only: skip Korean sites (도토리·와인21·데일리샷) during enrichment
+ENRICH_SKIP_DOMESTIC = os.getenv("ENRICH_SKIP_DOMESTIC", "").lower() in ("1", "true", "yes")
+
 # Security: token required for state-changing API calls (unset = private network only)
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 # Comma-separated list of extra origins allowed to call the API from a browser (default: none)

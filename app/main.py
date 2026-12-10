@@ -29,6 +29,7 @@ from app.config import (
     DAILY_COLLECT_HOUR,
     DAILY_COLLECT_MINUTE,
     ENRICH_INTERVAL_MINUTES,
+    OVERSEAS_SYNC_HOURS,
     STORES,
     USER_AGENT,
 )
@@ -62,8 +63,11 @@ from app.services.pipeline import (
     run_enrichment_backlog,
     rescore_all_offers,
     run_collection_pipeline,
+    sync_overseas_prices,
     sync_vinobot_if_due,
 )
+from app.services.domestic_sales import available_months, list_domestic_sales, sync_domestic_sales
+from app.services.overseas_sync import last_sync_info
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
 
@@ -156,6 +160,25 @@ async def _scheduled_vinobot_job() -> None:
         logger.warning("비노봇 sync failed: %s", exc)
 
 
+async def _scheduled_overseas_sync_job() -> None:
+    """Pull overseas Vivino prices published by the GitHub Actions job (every few hours)."""
+    try:
+        res = await sync_overseas_prices()
+        if res.get("status") == "ok":
+            logger.info("Overseas prices synced: %s matched, %s newly priced", res.get("matched"), res.get("priced"))
+    except Exception as exc:
+        logger.warning("Overseas price sync failed: %s", exc)
+
+
+async def _scheduled_domestic_sales_job() -> None:
+    """Refresh the 도토리와인 mart promotions (they change weekly to monthly)."""
+    try:
+        n = await sync_domestic_sales(get_conn)
+        logger.info("Domestic promotions refreshed: %d", n)
+    except Exception as exc:
+        logger.warning("Domestic promotion sync failed: %s", exc)
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     init_db()
@@ -194,6 +217,24 @@ async def lifespan(_app: FastAPI):
             max_instances=1,
             coalesce=True,
             next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
+        )
+        scheduler.add_job(
+            _scheduled_overseas_sync_job,
+            IntervalTrigger(hours=max(1, OVERSEAS_SYNC_HOURS), timezone=KST),
+            id="overseas_sync",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=30),
+        )
+        scheduler.add_job(
+            _scheduled_domestic_sales_job,
+            CronTrigger(hour=7, minute=30, timezone=KST),
+            id="domestic_sales",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(timezone.utc) + timedelta(seconds=20),
         )
         scheduler.start()
         logger.info(
@@ -359,7 +400,9 @@ def health() -> dict[str, Any]:
     with get_conn() as conn:
         offer_cnt = conn.execute("SELECT COUNT(*) FROM offers").fetchone()[0]
         unread_alerts = conn.execute("SELECT COUNT(*) FROM alerts WHERE is_read = 0").fetchone()[0]
+        overseas = last_sync_info(conn)
     return {
+        "overseas_sync": overseas,
         "status": "ok",
         "version": "3.0.0",
         "offers_count": offer_cnt,
@@ -849,6 +892,35 @@ def _vintage_compare(conn: Any, offer: dict[str, Any]) -> dict[str, Any]:
 async def domestic_search(q: str = Query(..., min_length=2, max_length=80)) -> dict[str, Any]:
     """Look a wine up by name in Korean domestic price sources (도토리와인 · 비노봇 · 데일리샷)."""
     return await search_domestic_sources(get_conn, q)
+
+
+@app.get("/api/domestic/sales")
+def get_domestic_sales(
+    month: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}$"),
+    mart: str | None = Query(default=None, max_length=40),
+    sort: str = Query(default="score", pattern="^(score|discount|price_asc|price_desc|ending)$"),
+    max_price: int | None = Query(default=None, ge=1000),
+    limit: int = Query(default=200, ge=1, le=500),
+) -> dict[str, Any]:
+    """국내와인구매 탭: 도토리와인 마트·편의점 할인 행사, 할인폭·시세·평점으로 점수화."""
+    with get_conn() as conn:
+        res = list_domestic_sales(conn, month=month, mart=mart, sort=sort, limit=500)
+        res["months"] = available_months(conn)
+    if max_price:
+        res["items"] = [x for x in res["items"] if x["sale_price_krw"] <= max_price]
+    res["items"] = res["items"][:limit]
+    return res
+
+
+@app.post("/api/domestic/sales/refresh")
+async def refresh_domestic_sales() -> dict[str, Any]:
+    n = await sync_domestic_sales(get_conn)
+    return {"status": "ok", "stored": n}
+
+
+@app.post("/api/overseas/sync")
+async def trigger_overseas_sync() -> dict[str, Any]:
+    return await sync_overseas_prices()
 
 
 @app.get("/api/vintage-charts")

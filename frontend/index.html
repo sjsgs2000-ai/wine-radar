@@ -17,19 +17,26 @@
         </div>
       </div>
 
+      <div class="mode-switch" role="tablist" aria-label="구매 방식">
+        <button class="mode-btn active" data-mode="direct" role="tab">✈️ 와인직구</button>
+        <button class="mode-btn" data-mode="domestic" role="tab">🛒 국내와인구매</button>
+      </div>
+
       <nav class="nav-tabs" role="tablist">
-        <button class="nav-tab active" data-tab="deals" role="tab">추천 와인</button>
-        <button class="nav-tab" data-tab="changes" role="tab">가격 변동</button>
-        <button class="nav-tab" data-tab="vintages" role="tab">빈티지 차트</button>
-        <button class="nav-tab" data-tab="domestic" role="tab">국내가 검색</button>
-        <button class="nav-tab" data-tab="alerts" role="tab">
+        <button class="nav-tab active" data-tab="deals" data-mode="direct" role="tab">추천 와인</button>
+        <button class="nav-tab" data-tab="changes" data-mode="direct" role="tab">가격 변동</button>
+        <button class="nav-tab" data-tab="vintages" data-mode="direct" role="tab">빈티지 차트</button>
+        <button class="nav-tab" data-tab="alerts" data-mode="direct" role="tab">
           실시간 알림 <span class="nav-badge hidden" id="nav-alert-badge">0</span>
         </button>
-        <button class="nav-tab" data-tab="calculator" role="tab">관부가세 계산기</button>
-        <button class="nav-tab" data-tab="stores" role="tab">직구몰 · 수집</button>
+        <button class="nav-tab" data-tab="calculator" data-mode="direct" role="tab">관부가세 계산기</button>
+        <button class="nav-tab" data-tab="stores" data-mode="direct" role="tab">직구몰 · 수집</button>
+        <button class="nav-tab hidden" data-tab="sales" data-mode="domestic" role="tab">이달의 할인</button>
+        <button class="nav-tab hidden" data-tab="domestic" data-mode="domestic" role="tab">국내가 검색</button>
+        <button class="nav-tab hidden" data-tab="vintages" data-mode="domestic" role="tab">빈티지 차트</button>
       </nav>
 
-      <div class="topbar-actions">
+      <div class="topbar-actions" data-mode-only="direct">
         <button id="btn-instant-watch" class="btn btn-outline" title="타운와인·다이렉트와인·굿딜와인 신규 공구/특가 즉시 확인">
           ⚡ 공구 빠른스캔
         </button>
@@ -42,7 +49,7 @@
 
   <main class="container main-content">
     <!-- KPI Strip -->
-    <section class="kpi-strip" id="kpi-strip">
+    <section class="kpi-strip" id="kpi-strip" data-mode-only="direct">
       <div class="kpi-card">
         <span class="kpi-label">재고 보유 / 전체 수집</span>
         <strong class="kpi-value" id="kpi-stock">-</strong>
@@ -226,6 +233,58 @@
         </div>
       </div>
       <div class="panel-card" id="vintage-heat"></div>
+    </section>
+
+    <!-- TAB (국내와인구매): monthly mart / convenience-store promotions -->
+    <section class="tab-panel" id="panel-sales">
+      <section class="deal-strip" id="sales-top">
+        <div class="deal-strip-head">
+          <div>
+            <h2 id="sales-top-title">이달의 국내 구매 추천</h2>
+            <p>마트·편의점 할인 행사 중 정상가 대비 할인폭, 평소 구매가 대비 가격, 비비노 평점을 합쳐 고른 와인입니다.</p>
+          </div>
+          <button class="btn-link" id="btn-sales-refresh" title="도토리와인에서 행사 목록을 다시 가져옵니다">새로고침 ↻</button>
+        </div>
+        <div class="deal-strip-row" id="sales-top-row"></div>
+      </section>
+
+      <div class="filter-panel">
+        <div class="filter-row primary-row">
+          <div class="search-box">
+            <span class="search-ico" aria-hidden="true">⌕</span>
+            <input id="sales-q" type="text" placeholder="와인명, 생산자, 품종, 국가 검색…" />
+          </div>
+          <select id="sales-month" aria-label="행사 월"><option value="">진행 중인 행사</option></select>
+          <select id="sales-sort" aria-label="정렬">
+            <option value="score">종합 추천순</option>
+            <option value="discount">할인율순</option>
+            <option value="price_asc">가격 낮은순</option>
+            <option value="price_desc">가격 높은순</option>
+            <option value="ending">행사 마감 임박순</option>
+          </select>
+          <select id="sales-max-price" aria-label="최대 가격">
+            <option value="">가격 제한 없음</option>
+            <option value="15000">1.5만원 이하</option>
+            <option value="30000">3만원 이하</option>
+            <option value="50000">5만원 이하</option>
+            <option value="100000">10만원 이하</option>
+          </select>
+        </div>
+        <div class="filter-row chips-row">
+          <div class="chip-group" id="sales-marts"></div>
+          <div class="inline-filters"><span class="muted small" id="sales-synced"></span></div>
+        </div>
+      </div>
+
+      <div class="results-bar">
+        <div class="results-count" id="sales-count">로딩 중…</div>
+        <div class="score-legend">
+          <span>점수 기준 (100점):</span>
+          <b>할인폭 40</b> · <b>평소 구매가 대비 35</b> · <b>비비노 25</b>
+        </div>
+      </div>
+      <div class="wine-grid" id="sales-grid"></div>
+      <p class="muted small sales-source">출처: 도토리와인(idataground.com) 마트·편의점 할인 행사. 매장·지점마다 가격과 재고가 다를 수 있습니다.</p>
     </section>
 
     <!-- TAB: Domestic price search -->

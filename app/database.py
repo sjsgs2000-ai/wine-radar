@@ -187,6 +187,35 @@ CREATE TABLE IF NOT EXISTS vinobot_catalog (
     synced_at TEXT NOT NULL
 );
 
+-- 도토리와인 마트·편의점 할인 행사 (monthly deals for the domestic purchase tab)
+CREATE TABLE IF NOT EXISTS domestic_sales (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mart_id INTEGER NOT NULL,
+    mart_name TEXT NOT NULL,
+    dotori_wine_id INTEGER NOT NULL,
+    wine_name TEXT NOT NULL,
+    wine_name_eng TEXT,
+    winery TEXT,
+    country TEXT,
+    country_code TEXT,
+    region TEXT,
+    grape TEXT,
+    sale_price_krw INTEGER NOT NULL,
+    normal_price_krw INTEGER,
+    market_min_krw INTEGER,
+    market_avg_krw INTEGER,
+    market_max_krw INTEGER,
+    sightings INTEGER,
+    from_date TEXT,
+    to_date TEXT,
+    note TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(mart_id, dotori_wine_id, from_date)
+);
+
+CREATE INDEX IF NOT EXISTS idx_domestic_sales_dates ON domestic_sales(to_date, from_date);
+
 CREATE TABLE IF NOT EXISTS wishlist (
     offer_id INTEGER PRIMARY KEY,
     target_krw INTEGER,
