@@ -12,6 +12,7 @@ import uvicorn
 from app.config import HOST, PORT
 from app.database import get_conn, init_db
 from app.services.domestic_sales import sync_domestic_sales
+from app.services.enrichment import VIVINO_STATS
 from app.services.overseas_sync import download_overseas, export_overseas, import_overseas
 from app.services.pipeline import (
     backfill_wine_metadata_and_vintages,
@@ -75,7 +76,7 @@ def main() -> None:
         while True:
             res = asyncio.run(run_enrichment_backlog(limit=args.batch))
             n += 1
-            print(json.dumps(res, ensure_ascii=False))
+            print(json.dumps({**res, "vivino": dict(VIVINO_STATS)}, ensure_ascii=False))
             if res.get("status") != "ok" or (args.rounds and n >= args.rounds):
                 break
     elif args.command == "overseas-export":

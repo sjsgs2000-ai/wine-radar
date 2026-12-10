@@ -7,11 +7,30 @@ on:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
+    env:
+      DATABASE_PATH: data/wine_radar.db
+      ENRICH_SKIP_DOMESTIC: "true"
+      ENRICH_CONCURRENCY: "2"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
-      - run: python tools/vivino_probe.py
+      - run: python -m app.cli collect --stores wcellar gooddealwine directwine --max-items 200 --enrich-limit 0
+      - name: Real lookups with outcome counts
+        run: |
+          python - <<'EOF'
+          import asyncio, json
+          from app.database import init_db
+          from app.services.pipeline import run_enrichment_backlog
+          from app.services.enrichment import VIVINO_STATS, VIVINO_MISSES
+          init_db()
+          for i in range(2):
+              res = asyncio.run(run_enrichment_backlog(limit=60))
+              print("ROUND", i, json.dumps(res), dict(VIVINO_STATS))
+          print("MISSES:")
+          for m in VIVINO_MISSES:
+              print("  ", m)
+          EOF

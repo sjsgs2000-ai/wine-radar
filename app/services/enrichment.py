@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 from dataclasses import dataclass, field, asdict
 import html as html_lib
 import json
@@ -32,6 +33,10 @@ from app.services.domestic_prices import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Outcome counts of Vivino lookups in this process (printed by `cli enrich`)
+VIVINO_STATS: collections.Counter[str] = collections.Counter()
+VIVINO_MISSES: list[str] = []  # a few names that found results but no matching wine
 
 MULTI_BOTTLE_CASE_RE = re.compile(
     r"\b(?:case\s+of|pack\s+of|set\s+of|coffret|assortment|vertical|\d+\s*[x×]\s*(?:75|750|375|1500)|(?:3|6|12)\s*bottles?)\b",
@@ -489,15 +494,18 @@ async def fetch_vivino_enrichment(
             headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
         )
         if resp.status_code != 200:
+            VIVINO_STATS[f"http_{resp.status_code}"] += 1
             return data, None
         body = resp.text
     except Exception as exc:
+        VIVINO_STATS["http_error"] += 1
         logger.debug("Vivino lookup failed (%s): %s", search_q, exc)
         return data, None
 
     matches, market_country = _extract_vivino_matches(body)
     data.vivino_market_country = market_country
     if not matches:
+        VIVINO_STATS["no_results"] += 1
         return data, None
 
     q_tokens = _norm_tokens(english_name)
@@ -556,6 +564,10 @@ async def fetch_vivino_enrichment(
             score_by_wine_id[wid_int] = f1
 
     if not grouped_by_wine_id:
+        VIVINO_STATS["no_name_match"] += 1
+        if len(VIVINO_MISSES) < 25:
+            top = (matches[0].get("vintage") or {}) if matches else {}
+            VIVINO_MISSES.append(f"{english_name!r} | producer={producer!r} | vivino top={top.get('name')!r}")
         return data, None
 
     best_wid = max(score_by_wine_id, key=lambda k: score_by_wine_id[k])
@@ -612,6 +624,7 @@ async def fetch_vivino_enrichment(
 
     # Compute robust all-vintage median overseas price across all matched vintages of this exact wine_id
     usd_price, price_basis, price_conf = _compute_robust_all_vintage_usd(same_wine_items, vintage, fx_rates)
+    VIVINO_STATS["priced" if usd_price else "matched_no_price"] += 1
     quote_obj: ReferenceQuote | None = None
     if usd_price:
         data.vivino_price_usd = usd_price
