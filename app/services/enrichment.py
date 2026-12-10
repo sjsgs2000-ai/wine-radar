@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
+import time
 from dataclasses import dataclass, field, asdict
 import html as html_lib
 import json
@@ -22,7 +24,7 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from app.config import ENRICH_SKIP_DOMESTIC, USER_AGENT
+from app.config import ENRICH_SKIP_DOMESTIC, USER_AGENT, VIVINO_MIN_INTERVAL, VIVINO_PAUSE_MINUTES
 from app.services.geography import GeoMatch, canonicalize_external, merge_geo
 from app.services.domestic_market import fetch_dailyshot_prices
 from app.services.domestic_prices import (
@@ -37,6 +39,37 @@ logger = logging.getLogger(__name__)
 # Outcome counts of Vivino lookups in this process (printed by `cli enrich`)
 VIVINO_STATS: collections.Counter[str] = collections.Counter()
 VIVINO_MISSES: list[str] = []  # a few names that found results but no matching wine
+
+# Vivino refuses (403/429) quick bursts of automated searches. Lookups therefore go one
+# at a time with a pause between them, and after a refusal we stop asking for a while.
+_vivino_locks: dict[int, asyncio.Lock] = {}  # one per event loop (the CLI runs several)
+_vivino_last = 0.0
+_vivino_paused_until = 0.0
+
+
+def vivino_paused() -> bool:
+    return time.monotonic() < _vivino_paused_until
+
+
+def _pause_vivino() -> None:
+    global _vivino_paused_until
+    _vivino_paused_until = time.monotonic() + VIVINO_PAUSE_MINUTES * 60
+    logger.warning("Vivino refused a lookup; pausing Vivino lookups for %d minutes", VIVINO_PAUSE_MINUTES)
+
+
+@contextlib.asynccontextmanager
+async def _vivino_slot():
+    """One Vivino request at a time, at least VIVINO_MIN_INTERVAL seconds apart."""
+    global _vivino_last
+    lock = _vivino_locks.setdefault(id(asyncio.get_running_loop()), asyncio.Lock())
+    async with lock:
+        wait = _vivino_last + VIVINO_MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            yield
+        finally:
+            _vivino_last = time.monotonic()
 
 MULTI_BOTTLE_CASE_RE = re.compile(
     r"\b(?:case\s+of|pack\s+of|set\s+of|coffret|assortment|vertical|\d+\s*[x×]\s*(?:75|750|375|1500)|(?:3|6|12)\s*bottles?)\b",
@@ -486,15 +519,22 @@ async def fetch_vivino_enrichment(
     if not search_q:
         return data, None
 
+    if vivino_paused():
+        VIVINO_STATS["skipped_paused"] += 1
+        return data, None
     url = f"https://www.vivino.com/search/wines?q={quote_plus(search_q)}"
     try:
-        resp = await client.get(
-            url,
-            timeout=14.0,
-            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
-        )
+        async with _vivino_slot():
+            resp = await client.get(
+                url,
+                timeout=14.0,
+                headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+            )
         if resp.status_code != 200:
             VIVINO_STATS[f"http_{resp.status_code}"] += 1
+            if resp.status_code in (403, 429):
+                # Vivino is refusing: respect it and stop asking for a while
+                _pause_vivino()
             return data, None
         body = resp.text
     except Exception as exc:

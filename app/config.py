@@ -34,6 +34,9 @@ OVERSEAS_PRICES_URL = os.getenv(
 ).strip()
 OVERSEAS_SYNC_HOURS = int(os.getenv("OVERSEAS_SYNC_HOURS", "6"))
 # Server-side only: skip Korean sites (도토리·와인21·데일리샷) during enrichment
+# Vivino refuses quick bursts: seconds between two lookups, and how long to stop after a refusal
+VIVINO_MIN_INTERVAL = float(os.getenv("VIVINO_MIN_INTERVAL", "3"))
+VIVINO_PAUSE_MINUTES = int(os.getenv("VIVINO_PAUSE_MINUTES", "60"))
 ENRICH_SKIP_DOMESTIC = os.getenv("ENRICH_SKIP_DOMESTIC", "").lower() in ("1", "true", "yes")
 
 # Security: token required for state-changing API calls (unset = private network only)
