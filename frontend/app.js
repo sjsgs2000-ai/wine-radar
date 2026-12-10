@@ -540,9 +540,94 @@ function initDomesticSearch() {
   });
 }
 
+/* ---------- Vintage chart tab: region lines (어쏨가이드 style) + full heat table ---------- */
+const VV_COLORS = ["#6b2a35", "#2f80ed", "#d64545", "#1f2a8a", "#2e7d4f"];
+const vvState = { country: "프랑스", selected: ["bordeaux_left_red", "bordeaux_right_red", "burgundy_red"], focus: 2020 };
+
+function vvGrade(s) {
+  return s >= 97 ? "레전드" : s >= 94 ? "그레이트" : s >= 90 ? "우수" : s >= 86 ? "양호" : "보통";
+}
+
+function renderVintageViz() {
+  const charts = vintageChartsCache || [];
+  const countries = [...new Set(charts.map((c) => c.country))];
+  $("#vv-country").innerHTML = countries
+    .map((c) => `<button class="vv-cty ${c === vvState.country ? "on" : ""}" data-cty="${esc(c)}">${esc(c)}</button>`)
+    .join("");
+  $$("#vv-country [data-cty]").forEach((b) =>
+    b.addEventListener("click", () => {
+      vvState.country = b.dataset.cty;
+      // jump to that country's regions, keep at most 5 lines
+      vvState.selected = charts.filter((c) => c.country === vvState.country).slice(0, 5).map((c) => c.key);
+      renderVintageViz();
+    })
+  );
+
+  const colorOf = (key) => VV_COLORS[vvState.selected.indexOf(key) % VV_COLORS.length];
+  const regions = charts.filter((c) => c.country === vvState.country || vvState.selected.includes(c.key));
+  $("#vv-regions").innerHTML = regions
+    .map((c) => {
+      const on = vvState.selected.includes(c.key);
+      return `<label class="vv-reg ${on ? "on" : ""}">
+        <input type="checkbox" data-reg="${esc(c.key)}" ${on ? "checked" : ""} />
+        <span class="vv-reg-name">${esc(c.label)}</span>
+        <span class="vv-reg-line" style="background:${on ? colorOf(c.key) : "transparent"}"></span>
+      </label>`;
+    })
+    .join("");
+  $$("#vv-regions [data-reg]").forEach((cb) =>
+    cb.addEventListener("change", () => {
+      const k = cb.dataset.reg;
+      if (cb.checked) {
+        if (vvState.selected.length >= 5) {
+          showToast("한 번에 5개 산지까지 비교할 수 있습니다.");
+          cb.checked = false;
+          return;
+        }
+        vvState.selected.push(k);
+      } else {
+        vvState.selected = vvState.selected.filter((x) => x !== k);
+      }
+      renderVintageViz();
+    })
+  );
+
+  const sel = vvState.selected.map((k) => charts.find((c) => c.key === k)).filter(Boolean);
+  WRCharts.vintageLines($("#vv-chart"), sel, {
+    colors: VV_COLORS,
+    focus: vvState.focus,
+    onFocus: (yv) => {
+      vvState.focus = yv;
+      renderVintageViz();
+    },
+  });
+
+  const rows = sel
+    .map((c, i) => {
+      const p = c.points.find((pp) => pp.vintage === vvState.focus);
+      return p
+        ? `<span class="vv-sum-item"><i style="background:${VV_COLORS[i % VV_COLORS.length]}"></i>${esc(c.label)} <b>${p.score}점</b> <em>${vvGrade(p.score)}</em></span>`
+        : "";
+    })
+    .filter(Boolean);
+  $("#vv-summary").innerHTML = rows.length
+    ? `<strong>${vvState.focus} 빈티지</strong>${rows.join("")}`
+    : `<strong>${vvState.focus} 빈티지</strong><span class="muted">선택한 산지의 점수가 없습니다.</span>`;
+}
+
 async function loadVintageHeat() {
   if (!vintageChartsCache) vintageChartsCache = (await api("/api/vintage-charts")).charts;
-  $("#vintage-heat").innerHTML = WRCharts.vintageHeatTable(vintageChartsCache, { from: 1995, to: 2024 });
+  renderVintageViz();
+}
+
+function initVintageControls() {
+  $("#vv-table-toggle").addEventListener("click", () => {
+    const box = $("#vintage-heat");
+    box.innerHTML = WRCharts.vintageHeatTable(vintageChartsCache || [], { from: 1995, to: 2024, highlight: vvState.focus });
+    const open = box.classList.toggle("hidden") === false;
+    $("#vv-table-toggle").textContent = open ? "표 닫기 ‹" : "표 전체보기 ›";
+    if (open) box.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
 }
 
 /* ---------- Modal charts ---------- */
@@ -1326,6 +1411,7 @@ async function bootstrap() {
   initChangesControls();
   initDomesticSearch();
   initSalesControls();
+  initVintageControls();
   const savedMode = localStorage.getItem(MODE_KEY);
   if (savedMode === "domestic") setMode("domestic");
   else setMode("direct", { openFirst: false });

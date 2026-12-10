@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WineRadar v3 — 와인 직구 · 국내가 비교 · 빈티지 차트 · 실시간 공구 알림</title>
-  <link rel="stylesheet" href="/assets/styles.css" />
+  <link rel="stylesheet" href="/assets/styles.css?v=7" />
 </head>
 <body>
   <header class="topbar">
@@ -229,10 +229,20 @@
       <div class="section-head">
         <div>
           <h2>산지별 빈티지 차트</h2>
-          <p class="muted">와인 애드버킷·와인 스펙테이터·디캔터 평가를 종합한 산지별 빈티지 점수(100점)입니다. 색이 진할수록 좋은 해이며, 칸마다 점수를 적어 두었습니다. 와인 상세에서는 해당 산지 차트와 판매 중인 다른 빈티지를 함께 보여줍니다.</p>
+          <p class="muted">와인 애드버킷·와인 스펙테이터·디캔터 평가를 종합한 산지별 빈티지 점수(100점)입니다. 비교할 산지를 고르고, 그래프에서 연도를 누르면 그 빈티지의 산지별 점수를 보여줍니다.</p>
         </div>
       </div>
-      <div class="panel-card" id="vintage-heat"></div>
+      <div class="panel-card vintage-viz">
+        <div class="vv-head">
+          <div class="vv-country" id="vv-country"></div>
+          <button class="btn-link" id="vv-table-toggle">표 전체보기 ›</button>
+        </div>
+        <div class="vv-regions" id="vv-regions"></div>
+        <p class="muted small vv-hint">좌우로 밀어 연도별 점수를 확인하세요. 최대 5개 산지까지 함께 볼 수 있습니다.</p>
+        <div id="vv-chart" class="vv-chart"></div>
+        <div class="vv-summary" id="vv-summary"></div>
+      </div>
+      <div class="panel-card mt-20 hidden" id="vintage-heat"></div>
     </section>
 
     <!-- TAB (국내와인구매): monthly mart / convenience-store promotions -->
@@ -475,7 +485,7 @@
   <!-- Toast -->
   <div class="toast hidden" id="toast"></div>
 
-  <script src="/assets/charts.js"></script>
-  <script src="/assets/app.js"></script>
+  <script src="/assets/charts.js?v=7"></script>
+  <script src="/assets/app.js?v=7"></script>
 </body>
 </html>

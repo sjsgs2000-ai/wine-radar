@@ -389,12 +389,33 @@ def chart_for(
     }
 
 
+CHART_COUNTRY = {
+    "bordeaux_left_red": "프랑스",
+    "bordeaux_right_red": "프랑스",
+    "bordeaux_sweet_white": "프랑스",
+    "burgundy_red": "프랑스",
+    "burgundy_white": "프랑스",
+    "champagne": "프랑스",
+    "rhone_north": "프랑스",
+    "rhone_south": "프랑스",
+    "loire_alsace_jura": "프랑스",
+    "piedmont": "이탈리아",
+    "tuscany": "이탈리아",
+    "california_red": "미국",
+    "california_white": "미국",
+    "spain": "스페인",
+    "germany_austria": "독일·오스트리아",
+    "australia": "호주",
+}
+
+
 def all_charts() -> list[dict[str, Any]]:
     """Every regional chart, in display order (for the vintage chart table)."""
     return [
         {
             "key": key,
             "label": label,
+            "country": CHART_COUNTRY.get(key, "기타"),
             "points": [{"vintage": y, "score": s} for y, s in sorted(scores.items())],
         }
         for key, (label, scores) in VINTAGE_CHARTS.items()
