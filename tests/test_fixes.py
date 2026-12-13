@@ -15,7 +15,7 @@ from app.services import pipeline
 from app.services.alerts import save_alert_settings
 from app.services.domestic_prices import build_domestic_reference_links, recompute_domestic_reference
 from app.services.enrichment import adjust_vivino_price_usd
-from app.services.geography import canonicalize_external, geo_labels, match_text, merge_geo
+from app.services.geography import TAXONOMY, canonicalize_external, geo_labels, match_text, merge_geo
 from app.services.normalizer import normalize_wine
 from app.services.recommender import evaluate_offer
 
@@ -313,3 +313,72 @@ def test_public_clients_blocked_without_admin_token(temp_db, monkeypatch):
     assert client.put("/api/alerts/settings", json={"enabled": False}).status_code == 403
     local = TestClient(main_mod.app, client=("192.168.0.10", 5000))
     assert local.put("/api/alerts/settings", json={"enabled": True}).status_code == 200
+
+
+def test_japan_regions_split_and_no_country_eq_region():
+    for c_key, _c_label, _ca, regions in TAXONOMY:
+        for r_key, _r_label, _ra, _subs in regions:
+            assert r_key != c_key, f"placeholder region duplicates country {c_key}"
+
+    assert (g := match_text("Agri Coeur 風をまつ 2024")) and (g.country, g.region, g.sub_region) == ("Japan", "Hokkaido", None)
+    assert (g := match_text("Domaine Takahiko Nana Tsu Mori 2021")) and (g.country, g.region) == ("Japan", "Hokkaido")
+    assert (g := match_text("Rubaiyat Koshu Barrel Aged 2023")) and (g.country, g.region) == ("Japan", "Yamanashi")
+    assert (g := match_text("Grace Wine Gris de Koshu 2023")) and (g.country, g.region) == ("Japan", "Yamanashi")
+    assert (g := match_text("Shiojiri Nagano Chardonnay 2022")) and (g.country, g.region) == ("Japan", "Nagano")
+
+
+def test_regions_endpoint_respects_in_stock_only(fake_world):
+    FakeCollector.catalog = {
+        "wcellar": [
+            RawOffer(
+                store_code="wcellar",
+                external_id="in-1",
+                raw_title="Chateau Latour 2015",
+                url="https://example.test/wcellar/in-1",
+                currency="EUR",
+                list_price_fx=500.0,
+                in_stock=True,
+            ),
+            RawOffer(
+                store_code="wcellar",
+                external_id="out-1",
+                raw_title="Vega Sicilia Unico 2012",
+                url="https://example.test/wcellar/out-1",
+                currency="EUR",
+                list_price_fx=400.0,
+                in_stock=False,
+            ),
+        ]
+    }
+    _run(store_codes=["wcellar"])
+    client = TestClient(main_mod.app)
+
+    tree_in = client.get("/api/regions", params={"in_stock_only": "true"}).json()
+    countries_in = {c["country"]: c["cnt"] for c in tree_in["countries"]}
+    assert countries_in == {"France": 1}
+
+    tree_all = client.get("/api/regions", params={"in_stock_only": "false"}).json()
+    countries_all = {c["country"]: c["cnt"] for c in tree_all["countries"]}
+    assert countries_all == {"France": 1, "Spain": 1}
+
+    assert client.get("/api/recommendations", params={"country": "Spain", "in_stock_only": "true"}).json()["total"] == 0
+    assert client.get("/api/recommendations", params={"country": "Spain", "in_stock_only": "false"}).json()["total"] == 1
+
+
+def test_wine21_legacy_domestic_price_krw_scrubbed_and_ignored(fake_world):
+    _run(store_codes=["wcellar"])
+    with db.get_conn() as conn:
+        wid = conn.execute("SELECT id FROM wines LIMIT 1").fetchone()[0]
+        conn.execute("UPDATE wines SET domestic_price_krw = 999000 WHERE id = ?", (wid,))
+        conn.execute("DELETE FROM app_meta WHERE key = 'geo_schema_version'")
+
+    pipeline.ensure_geo_backfill()
+    pipeline.rescore_all_offers()
+
+    with db.get_conn() as conn:
+        w = conn.execute("SELECT domestic_price_krw, domestic_street_krw FROM wines WHERE id = ?", (wid,)).fetchone()
+        o = conn.execute("SELECT savings_vs_domestic_krw FROM offers WHERE wine_id = ?", (wid,)).fetchone()
+    assert w["domestic_price_krw"] is None
+    assert w["domestic_street_krw"] is None
+    assert o["savings_vs_domestic_krw"] is None
+

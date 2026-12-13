@@ -235,7 +235,10 @@ TAXONOMY: list[CountryDef] = [
         ("Tokaj", "토카이", ("tokaj", "tokaji", "토카이", "aszu", "esszencia", "eszencia", "pajzos", "oremus", "disznoko", "royal tokaji"), []),
     ]),
     ("Japan", "일본", ("japan", "일본"), [
-        ("Japan", "일본 산지", ("hokkaido", "홋카이도", "yamanashi", "야마나시", "nagano", "나가노", "koshu", "agri coeur", "domaine takahiko", "nikki hills", "yoichi", "요이치"), []),
+        ("Hokkaido", "홋카이도", ("hokkaido", "홋카이도", "yoichi", "요이치", "otaru", "오타루", "domaine takahiko", "도멘 타카히코", "nikki hills", "니키 힐즈", "agri coeur", "아그리 쾨르", "sorachi", "소라치"), []),
+        ("Yamanashi", "야마나시", ("yamanashi", "야마나시", "koshu", "코슈", "고슈", "katsunuma", "rubaiyat", "grace wine", "그레이스 와인"), []),
+        ("Nagano", "나가노", ("nagano", "나가노", "shiojiri", "kikyogahara"), []),
+        ("Kyoto / Tamba", "교토 · 탄바", ("tamba wine", "kyoto wine", "단바 와인"), []),
     ]),
     ("Greece", "그리스", ("greece", "그리스", "santorini", "산토리니", "gerovassiliou", "게로바실라우", "ktima", "크티마", "naoussa", "nemea", "assyrtiko", "아시르티코", "xinomavro"), []),
     ("Lebanon", "레바논", ("lebanon", "레바논", "chateau musar", "샤또 뮈자르"), []),

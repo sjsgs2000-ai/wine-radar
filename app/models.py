@@ -23,7 +23,7 @@ class TaxCalculationRequest(BaseModel):
 class BenchmarkUpdateRequest(BaseModel):
     ws_price_usd: float | None = Field(default=None, gt=0, description="와인서처 글로벌 평균가 (USD, 세전)")
     ws_price_krw: int | None = Field(default=None, gt=0, description="와인서처 평균가 (KRW 직접 입력 시)")
-    domestic_price_krw: int | None = Field(default=None, gt=0, description="국내 소비자가/구입가 (KRW)")
+    domestic_price_krw: int | None = Field(default=None, gt=0, description="직접 입력 국내 실구매가 (KRW, 와인21 제외)")
     vivino_rating: float | None = Field(default=None, ge=1.0, le=5.0)
     vivino_ratings_count: int | None = Field(default=None, ge=0)
     rp_score: int | None = Field(default=None, ge=50, le=100)

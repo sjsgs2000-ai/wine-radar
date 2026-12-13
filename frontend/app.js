@@ -158,7 +158,8 @@ async function loadSummary() {
 
 /* Country → Region → Sub-region cascading filter (canonical taxonomy from /api/regions) */
 async function loadRegions() {
-  const data = await api("/api/regions");
+  const inStockOnly = $("#filter-instock").checked ? "true" : "false";
+  const data = await api(`/api/regions?in_stock_only=${inStockOnly}`);
   state.regionsData = data;
   const cSel = $("#filter-country");
   const cur = cSel.value;
@@ -168,7 +169,7 @@ async function loadRegions() {
       .map((c) => `<option value="${esc(c.country)}">${esc(c.label)} (${c.cnt})</option>`)
       .join("") +
     (data.unknown_count ? `<option value="__unknown__">산지 미확인 (${data.unknown_count})</option>` : "");
-  cSel.value = data.countries.some((c) => c.country === cur) || cur === "__unknown__" ? cur : "";
+  cSel.value = data.countries.some((c) => c.country === cur) || (cur === "__unknown__" && data.unknown_count > 0) ? cur : "";
   populateRegionOptions();
 }
 
@@ -1082,7 +1083,6 @@ function initEvents() {
     "#filter-sort",
     "#filter-grade",
     "#filter-max-price",
-    "#filter-instock",
     "#filter-instant",
     "#filter-vintage94",
     "#filter-domestic",
@@ -1095,13 +1095,18 @@ function initEvents() {
     });
   });
 
-  $("#btn-reset-filters").addEventListener("click", () => {
+  $("#filter-instock").addEventListener("change", async () => {
+    state.offset = 0;
+    await loadRegions();
+    await loadRecommendations();
+  });
+
+  $("#btn-reset-filters").addEventListener("click", async () => {
     $("#filter-q").value = "";
     $("#filter-store").value = "";
     $("#filter-country").value = "";
     $("#filter-region").value = "";
     $("#filter-subregion").value = "";
-    populateRegionOptions();
     $("#filter-type").value = "";
     $("#filter-grade").value = "";
     $("#filter-max-price").value = "";
@@ -1113,7 +1118,8 @@ function initEvents() {
     $("#filter-benchmarked").checked = false;
     $("#filter-wishlist").checked = false;
     state.offset = 0;
-    loadRecommendations();
+    await loadRegions();
+    await loadRecommendations();
   });
 
   $("#modal-close").addEventListener("click", () => $("#wine-modal").classList.add("hidden"));

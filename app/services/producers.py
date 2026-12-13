@@ -230,7 +230,7 @@ PRODUCERS: list[tuple[str, tuple[str, ...], tuple[str | None, str | None, str | 
     ("Yangarra", ("yangarra",), ("Australia", "South Australia", "McLaren Vale")),
     ("Caliterra", ("caliterra",), ("Chile", "Maipo / Colchagua", None)),
     ("Sutil", ("vina sutil", "sutil"), ("Chile", "Maipo / Colchagua", None)),
-    ("Agri Coeur", ("agri coeur",), ("Japan", "Japan", None)),
+    ("Agri Coeur", ("agri coeur",), ("Japan", "Hokkaido", None)),
 ]
 
 

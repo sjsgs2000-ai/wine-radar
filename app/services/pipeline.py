@@ -166,7 +166,7 @@ async def run_collection_pipeline(
 
                         existing_wine = conn.execute(
                             """
-                            SELECT id, enriched_at, fair_price_krw, domestic_price_krw,
+                            SELECT id, enriched_at, fair_price_krw,
                                    country, region, sub_region
                             FROM wines WHERE wine_key = ?
                             """,
@@ -791,7 +791,7 @@ def _interleave_by_store(candidates: list[EnrichCandidate]) -> list[EnrichCandid
     return out
 
 
-GEO_SCHEMA_VERSION = "3"  # 3: producer dictionary, vendor validation, catalogue inference
+GEO_SCHEMA_VERSION = "4"  # 4: split Japan regions & scrub legacy Wine21 domestic_price_krw
 
 
 def _delete_orphan_wines() -> int:
@@ -849,6 +849,7 @@ def ensure_geo_backfill() -> int:
             """
         )
         # Wine21 importer prices (domestic_price_krw) are no longer used for comparison
+        conn.execute("UPDATE wines SET domestic_price_krw = NULL WHERE domestic_price_krw IS NOT NULL")
         for (wid,) in conn.execute("SELECT id FROM wines").fetchall():
             recompute_domestic_reference(conn, wid)
         conn.execute(
@@ -1079,7 +1080,7 @@ def rescore_all_offers(
                 w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country,
                 w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
                 w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
-                w.domestic_price_krw, w.domestic_street_krw,
+                w.domestic_street_krw,
                 w.rp_score, w.js_score, w.ws_critic_score, w.we_score
             FROM offers o
             JOIN wines w ON w.id = o.wine_id
