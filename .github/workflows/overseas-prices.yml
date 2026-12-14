@@ -7,12 +7,21 @@ name: Overseas Vivino prices
 
 on:
   schedule:
-    - cron: "30 20 * * *"   # 05:30 KST, before the 08:00 local collection
+    - cron: "15 */4 * * *"   # Every 4 hours (polite batches instead of one burst)
   workflow_dispatch:
     inputs:
-      rounds:
-        description: "Vivino lookup batches (60 wines each)"
+      directwine_harvest:
+        description: "Max directwine pages to harvest embedded Vivino URLs"
+        default: "80"
+      wine_pages:
+        description: "Max /w/{wine_id} pages to expand into vintage IDs"
+        default: "20"
+      searches:
+        description: "Max unique /search/wines queries for unmatched wines"
         default: "15"
+      price_batches:
+        description: "Max batched /api/prices calls (35 vintages per request)"
+        default: "12"
 
 permissions:
   contents: write
@@ -24,11 +33,13 @@ concurrency:
 jobs:
   collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     env:
       DATABASE_PATH: data/wine_radar.db
       ENRICH_SKIP_DOMESTIC: "true"
-      ENRICH_CONCURRENCY: "2"
+      ENRICH_CONCURRENCY: "1"
+      VIVINO_MIN_INTERVAL: "4.5"
+      VIVINO_PAUSE_MINUTES: "60"
       AUTO_SCHEDULE_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
@@ -49,11 +60,16 @@ jobs:
       - name: Collect store listings (no lookups yet)
         run: python -m app.cli collect --max-items 0 --enrich-limit 0
 
-      - name: Skip wines looked up in earlier runs
+      - name: Import cached Vivino IDs, vintage maps, and prior prices
         run: python -m app.cli overseas-import --file prev.json --mark-enriched
 
-      - name: Look up new wines on Vivino
-        run: python -m app.cli enrich --batch 60 --rounds "${{ github.event.inputs.rounds || '15' }}"
+      - name: Two-stage Vivino ID discovery and batched /api/prices sync
+        run: |
+          python -m app.cli vivino-sync \
+            --harvest-store-limit "${{ github.event.inputs.directwine_harvest || '80' }}" \
+            --wine-pages "${{ github.event.inputs.wine_pages || '20' }}" \
+            --searches "${{ github.event.inputs.searches || '15' }}" \
+            --price-batches "${{ github.event.inputs.price_batches || '12' }}"
 
       - name: Export
         run: python -m app.cli overseas-export --out overseas_prices.json --merge prev.json

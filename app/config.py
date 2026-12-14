@@ -35,6 +35,10 @@ OVERSEAS_PRICES_URL = os.getenv(
 OVERSEAS_SYNC_HOURS = int(os.getenv("OVERSEAS_SYNC_HOURS", "6"))
 # Server-side only: skip Korean sites (도토리·와인21·데일리샷) during enrichment
 ENRICH_SKIP_DOMESTIC = os.getenv("ENRICH_SKIP_DOMESTIC", "").lower() in ("1", "true", "yes")
+# Vivino CloudFront WAF refuses rapid bursts: pace requests single-threaded and stop on 403/429
+VIVINO_MIN_INTERVAL = float(os.getenv("VIVINO_MIN_INTERVAL", "4.0"))
+VIVINO_PAUSE_MINUTES = int(os.getenv("VIVINO_PAUSE_MINUTES", "60"))
+VIVINO_PRICE_BATCH_SIZE = int(os.getenv("VIVINO_PRICE_BATCH_SIZE", "35"))
 
 # Security: token required for state-changing API calls (unset = private network only)
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()

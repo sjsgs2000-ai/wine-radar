@@ -82,9 +82,9 @@ def test_korean_names_do_not_collapse_to_same_key():
 
 
 def test_vivino_market_adjustment():
-    assert adjust_vivino_price_usd(100.0, "US", "France") == 82.0
+    assert adjust_vivino_price_usd(100.0, "US", "France") == 100.0
     assert adjust_vivino_price_usd(100.0, "US", "USA") == 100.0
-    assert adjust_vivino_price_usd(120.0, "FR", "France") == 100.0
+    assert adjust_vivino_price_usd(120.0, "FR", "France") == 120.0
     assert adjust_vivino_price_usd(100.0, "KR", "France") is None
 
 

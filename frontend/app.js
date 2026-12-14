@@ -120,7 +120,7 @@ async function loadSummary() {
   $("#kpi-recommended").textContent = `${k.recommended_count.toLocaleString()}병`;
   $("#kpi-s-grade").textContent = `S등급 강력추천 ${k.s_grade_count.toLocaleString()}병`;
   $("#kpi-compared").textContent = `해외 ${k.benchmarked_count} · 국내 ${k.domestic_matched_count}`;
-  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `해외가 대비 중앙값 ${k.avg_ws_ratio}배` : "비비노 마켓 보정 해외가 기준";
+  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `해외가 대비 중앙값 ${k.avg_ws_ratio}배` : "비비노 순수 해외 중앙값 기준";
   $("#kpi-vintage").textContent = `${k.great_vintage_count.toLocaleString()}병`;
 
   const fx = data.fx_rates || {};
