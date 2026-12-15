@@ -51,6 +51,7 @@ def main() -> None:
     p_oimp.add_argument("--file", default=None)
     p_oimp.add_argument("--url", default=None, help="Default: OVERSEAS_PRICES_URL")
     p_oimp.add_argument("--mark-enriched", action="store_true", help="Server side: skip wines already looked up")
+    sub.add_parser("shops-sync", help="Download US wine shops' price lists and match them as overseas prices")
     sub.add_parser("sales", help="Refresh 도토리와인 mart/convenience-store wine promotions")
 
     p_serve = sub.add_parser("serve", help="Run FastAPI web server")
@@ -124,6 +125,11 @@ def main() -> None:
         if res["priced"] and not args.mark_enriched:
             rescore_all_offers(record_snapshot=False)
         print(json.dumps(res, ensure_ascii=False))
+    elif args.command == "shops-sync":
+        from app.services.pipeline import sync_overseas_shops_if_due
+
+        n = asyncio.run(sync_overseas_shops_if_due(force=True))
+        print(f"Synced {n} overseas shop wines.")
     elif args.command == "sales":
         n = asyncio.run(sync_domestic_sales(get_conn))
         print(f"Stored {n} domestic promotions.")

@@ -404,9 +404,13 @@ async function loadBacklogNote() {
     const parts = [];
     if (os && os.at) {
       const when = new Date(os.generated_at || os.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-      parts.push(`🌐 해외 서버에서 수집한 비비노 해외가 <b>${Number(os.matched || 0).toLocaleString()}병</b> 반영 (${when} 기준)`);
+      parts.push(`🌐 해외 서버에서 수집한 비비노 해외가 <b>${Number(os.priced || 0).toLocaleString()}병</b> 반영 (${when} 기준)`);
     } else {
       parts.push(`🌐 한국 IP에서는 비비노가 국내 판매가(세금 포함)만 보여줘서, 해외가는 <b>해외 서버(GitHub Actions)</b>가 매일 수집한 값을 받아 씁니다. 아직 받은 해외가가 없습니다.`);
+    }
+    const sh = h.overseas_shops;
+    if (sh && sh.matched) {
+      parts.push(`🇺🇸 미국 와인샵 ${Number(sh.listings || 0).toLocaleString()}종 중 <b>${Number(sh.matched).toLocaleString()}병</b> 매칭`);
     }
     if (b.no_price + b.never > 0) {
       parts.push(`해외가 없는 와인 <b>${(b.no_price + b.never).toLocaleString()}병</b>은 <b>잠정</b> 점수로 표시합니다.`);
@@ -467,6 +471,26 @@ function initChangesControls() {
 let vintageChartsCache = null;
 const CONF_LABEL = { high: "높음", medium: "보통", low: "낮음", single: "보통" };
 const DOM_SOURCE_LABEL = { vinobot: "비노봇", dailyshot: "데일리샷", dotori: "도토리와인" };
+
+function benchmarkLabel(d) {
+  if (d.benchmark_source === "overseas_shops") return "미국 와인샵 시세";
+  if (d.benchmark_source === "vivino_shops_consensus") return "비비노 + 미국 와인샵 평균";
+  return d.vivino_price_basis || "비비노 전빈티지 중앙값";
+}
+
+function renderOverseasShops(d) {
+  const rows = d.overseas_shops || [];
+  if (!rows.length) return "";
+  return `<div class="modal-section"><h4>🇺🇸 미국 와인샵 판매가 (해외 기준가)</h4>
+  <p class="small muted" style="margin:0 0 6px">${d.shop_price_note ? `${esc(d.shop_price_note)} · ` : ""}미국 판매가(판매세 별도)를 그대로 씁니다. 비비노 가격이 있으면 두 값이 비슷할 때 평균을 냅니다.</p>
+  <table class="simple-table dom-market"><thead><tr><th>와인샵</th><th>상품</th><th>빈티지</th><th class="num">가격</th></tr></thead><tbody>
+    ${rows
+      .map(
+        (r) => `<tr><td>${esc(r.shop_name)}</td><td><a href="${esc(r.url)}" target="_blank" rel="noopener">${esc(r.title)} ↗</a></td><td>${r.vintage || "-"}</td><td class="num"><strong>$${Number(r.price_usd).toFixed(2)}</strong></td></tr>`
+      )
+      .join("")}
+  </tbody></table></div>`;
+}
 
 function renderDomesticMarket(d) {
   const rows = (d.domestic_market || []).map((m) => ({
@@ -752,9 +776,9 @@ async function openWineModal(offerId) {
             </span>
           </div>
           <div class="pc-col">
-            <span class="pc-label">${esc(d.vivino_price_basis || "비비노 전빈티지 중앙값")}</span>
+            <span class="pc-label">${esc(benchmarkLabel(d))}</span>
             <span class="pc-val">${d.benchmark_krw ? fmtKrw(d.benchmark_krw) : "미매칭"}</span>
-            <span class="pc-sub">${d.vivino_price_usd ? `$${d.vivino_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}${d.price_confidence ? ` · 신뢰도 ${CONF_LABEL[d.price_confidence] || d.price_confidence}` : ""}</span>
+            <span class="pc-sub">${d.vivino_price_usd ? `비비노 $${d.vivino_price_usd} · ` : ""}${d.shop_price_usd ? `미국 와인샵 $${d.shop_price_usd} · ` : ""}${d.ws_ratio ? d.ws_ratio.toFixed(2) + "배" : ""}${d.price_confidence ? ` · 신뢰도 ${CONF_LABEL[d.price_confidence] || d.price_confidence}` : ""}</span>
           </div>
         </div>
 
@@ -850,6 +874,8 @@ async function openWineModal(offerId) {
       ${d.tasting_notes ? `<p class="small" style="margin:4px 0"><strong>테이스팅 노트:</strong> ${esc(d.tasting_notes)}</p>` : ""}
       ${d.food_pairing ? `<p class="small muted" style="margin:4px 0"><strong>추천 음식:</strong> ${esc(d.food_pairing)}</p>` : ""}
     </div>
+
+    ${renderOverseasShops(d)}
 
     <!-- Domestic Price Sightings (Dotori / Asommguide Style) -->
     <div class="modal-section">
