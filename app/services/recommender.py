@@ -13,6 +13,10 @@ Transparent 4-pillar breakdown (100점 만점):
      중립 22점 쪽으로 60%만 반영(최대 약 39점) → 국내가만 있는 와인이 해외가 확인된
      와인보다 유리해지지 않음. 둘 다 없으면 중립 22점.
      (상점 세일은 보너스 항목에서 한 번만 반영)
+   - 해외가가 없고 다른 추적 직구몰도 같은 와인을 팔면 '직구몰 비교': 그중 최저가 대비
+     0.8배 이하 36점 · 같으면 26점 · 1.3배 이상 10점 (국내가가 있으면 위 잠정 점수와 평균).
+     상한 36점이라 해외가가 확인된 와인보다 유리해지지 않음. 최근 90일 내 품절가도 포함,
+     같은 빈티지가 없으면 ±2년 빈티지와 비교하되 60%만 반영.
    - 해외가 신뢰도: 비비노 빈티지 시세가 서로 맞으면 그대로, 보통이면 90%, 낮으면 65%만
      반영(중립 22점 쪽으로 당김). 해외가가 국내가의 90%를 넘으면 잘못 잡힌 값으로 보고 '낮음'.
 2. 비비노 평가 (최대 25점)
@@ -51,6 +55,24 @@ CONFIDENCE_WEIGHT = {"high": 1.0, "medium": 0.9, "single": 0.9, "low": 0.65}
 IMPLAUSIBLE_VS_DOMESTIC = 0.9
 
 
+# Peer comparison (no overseas price): this offer vs the cheapest OTHER tracked direct-import
+# store for the same wine. Capped well below a verified overseas price's 50 points.
+PEER_MAX_PTS = 36.0
+# Compared with a neighbouring vintage (±2 years) of the same wine: this share of the score is kept
+NEAR_VINTAGE_WEIGHT = 0.6
+
+
+def _peer_points(ratio: float) -> float:
+    """Price points for landed / cheapest-other-store ratio (0.8 or less -> 36, 1.0 -> 26, 1.3+ -> 10)."""
+    if ratio <= 0.80:
+        return PEER_MAX_PTS
+    if ratio <= 1.00:
+        return PEER_MAX_PTS - (ratio - 0.80) / 0.20 * 10.0
+    if ratio <= 1.30:
+        return 26.0 - (ratio - 1.00) / 0.30 * 14.0
+    return 10.0
+
+
 def _ratio_points(ratio: float) -> float:
     """Price points (0-50) for landed / overseas-benchmark ratio."""
     if ratio <= 1.00:
@@ -79,6 +101,11 @@ class RecommendationResult:
     reason: str
     provisional: bool = False  # no overseas benchmark yet: price pillar is an estimate
     price_confidence: str | None = None  # high | medium | low for the overseas benchmark
+    # What the price pillar was measured against: overseas | peer | domestic | none
+    price_basis: str = "none"
+    peer_min_krw: int | None = None
+    peer_store: str | None = None
+    peer_vintage: int | None = None  # set when compared with a neighbouring vintage
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -90,9 +117,41 @@ def _score_price_value(
     domestic_krw: int | None = None,
     discount_pct: float = 0.0,
     benchmark_confidence: str | None = None,
+    peer_krw: int | None = None,
+    peer_store: str | None = None,
+    peer_vintage: int | None = None,
 ) -> tuple[float, float | None, int | None, int | None, str]:
     """Return (score_0_to_50, ws_ratio, savings_vs_import, savings_vs_domestic, note)."""
     savings_domestic = (domestic_krw - landed_krw) if (domestic_krw and domestic_krw > 0 and landed_krw > 0) else None
+
+    if (not benchmark_krw or benchmark_krw <= 0) and peer_krw and peer_krw > 0 and landed_krw > 0:
+        # No overseas price, but another tracked store sells the same wine: compare with it.
+        peer_ratio = landed_krw / peer_krw
+        pts = _peer_points(peer_ratio)
+        if peer_vintage:
+            # Only a neighbouring vintage to compare with: count it partly
+            pts = NEUTRAL_PRICE_PTS + (pts - NEUTRAL_PRICE_PTS) * NEAR_VINTAGE_WEIGHT
+        diff = peer_krw - landed_krw
+        where = f"{peer_store} " if peer_store else "다른 직구몰 "
+        if peer_vintage:
+            where += f"{peer_vintage} 빈티지 "
+        if diff > 0:
+            note = f"직구몰 비교: {where}최저가보다 {diff:,}원 저렴 ({-diff / peer_krw * 100:+.0f}%)"
+        elif diff == 0:
+            note = f"직구몰 비교: {where}최저가와 같음"
+        else:
+            note = f"직구몰 비교: {where}최저가보다 {abs(diff):,}원 비쌈 ({-diff / peer_krw * 100:+.0f}%)"
+        if savings_domestic is not None and domestic_krw:
+            # Blend in the domestic-price estimate (same weighting as the domestic-only case)
+            est_ratio = landed_krw / (domestic_krw / DOMESTIC_TO_OVERSEAS)
+            dom_pts = NEUTRAL_PRICE_PTS + (_ratio_points(est_ratio) - NEUTRAL_PRICE_PTS) * ESTIMATE_WEIGHT
+            pts = (pts + dom_pts) / 2
+            note += (
+                f" · 국내가보다 {savings_domestic:,}원 저렴"
+                if savings_domestic >= 0
+                else f" · 국내가보다 {abs(savings_domestic):,}원 비쌈"
+            )
+        return round(min(PEER_MAX_PTS, pts), 1), None, None, savings_domestic, note + " · 해외가 확인 전"
 
     if not benchmark_krw or benchmark_krw <= 0 or landed_krw <= 0:
         # No overseas price yet. A domestic price is turned into an overseas estimate and
@@ -277,12 +336,25 @@ def evaluate_offer(
     is_label_damaged: bool = False,
     in_stock: bool = True,
     benchmark_confidence: str | None = None,
+    peer_krw: int | None = None,
+    peer_store: str | None = None,
+    peer_vintage: int | None = None,
 ) -> RecommendationResult:
     """Calculate overall 0-100 Buy Score and grade (S/A/B/C)."""
     price_pts, ws_ratio, savings, savings_dom, price_note = _score_price_value(
         landed_krw, benchmark_krw, domestic_krw=domestic_krw, discount_pct=discount_pct,
-        benchmark_confidence=benchmark_confidence,
+        benchmark_confidence=benchmark_confidence, peer_krw=peer_krw, peer_store=peer_store,
+        peer_vintage=peer_vintage,
     )
+    has_benchmark = bool(benchmark_krw and benchmark_krw > 0)
+    if has_benchmark:
+        price_basis = "overseas"
+    elif peer_krw and peer_krw > 0:
+        price_basis = "peer"
+    elif domestic_krw and domestic_krw > 0:
+        price_basis = "domestic"
+    else:
+        price_basis = "none"
     vivino_pts, vivino_note = _score_vivino(vivino_rating, vivino_ratings_count)
     vint_pts, vint_note = _score_vintage_chart(
         vintage_score, vintage_grade=vintage_grade, is_nv=is_nv
@@ -335,4 +407,8 @@ def evaluate_offer(
             if "신뢰도 낮음" in price_note
             else benchmark_confidence
         ),
+        price_basis=price_basis,
+        peer_min_krw=peer_krw if price_basis == "peer" else None,
+        peer_store=peer_store if price_basis == "peer" else None,
+        peer_vintage=peer_vintage if price_basis == "peer" else None,
     )

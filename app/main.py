@@ -378,6 +378,11 @@ def _format_offer_row(row: Any) -> dict[str, Any]:
     # How far the overseas benchmark can be trusted (high | medium | low), set by the scorer
     sb = d.get("score_breakdown") if isinstance(d.get("score_breakdown"), dict) else {}
     d["price_confidence"] = sb.get("price_confidence") if d["price_verified"] else None
+    # overseas | peer (other direct-import stores) | domestic | none
+    d["price_basis"] = sb.get("price_basis") or ("overseas" if d["price_verified"] else "none")
+    d["peer_min_krw"] = sb.get("peer_min_krw")
+    d["peer_store"] = sb.get("peer_store")
+    d["peer_vintage"] = sb.get("peer_vintage")
 
     d["in_stock"] = bool(d.get("in_stock"))
     d["is_nv"] = bool(d.get("is_nv"))

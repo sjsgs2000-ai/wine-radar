@@ -277,6 +277,11 @@ function priceCompareLine(item) {
     const good = item.ws_ratio <= 1.25;
     return `<span class="cmp ${good ? "cmp-good" : ""}" title="${esc(item.vivino_price_basis || "해외 평균가")} ${fmtKrw(item.benchmark_krw)}">해외 평균가 대비 <b>${item.ws_ratio.toFixed(2)}배</b></span>`;
   }
+  if (item.price_basis === "peer" && item.peer_min_krw) {
+    const diff = item.peer_min_krw - item.landed_krw;
+    const label = diff > 0 ? `▼ ${fmtShortKrw(diff)}` : diff < 0 ? `▲ ${fmtShortKrw(-diff)}` : "같음";
+    return `<span class="cmp ${diff > 0 ? "cmp-good" : ""}" title="${esc(item.peer_store || "")} ${fmtKrw(item.peer_min_krw)}">${esc(item.peer_store || "타 직구몰")} 대비 <b>${label}</b></span>`;
+  }
   if (item.domestic_street_krw && item.savings_vs_domestic_krw != null) {
     const save = item.savings_vs_domestic_krw;
     return `<span class="cmp ${save > 0 ? "cmp-good" : ""}">국내가 대비 <b>${save >= 0 ? "▼ " + fmtShortKrw(save) : "▲ " + fmtShortKrw(-save)}</b></span>`;
@@ -315,7 +320,7 @@ function renderWineCard(item) {
         <div class="card-geo">${esc(item.geo_path_label || "산지 미확인")}${item.producer ? ` · ${esc(item.producer)}` : ""}</div>
         <div class="card-price-row">
           <strong class="card-price">${fmtKrw(item.landed_krw)}</strong>
-          <span class="card-score ${provisional ? "provisional" : ""}" title="${provisional ? "해외 평균가 확인 전 잠정 점수" : "추천 점수 (100점)"}">${Number(item.buy_score).toFixed(1)}점${provisional ? " · 잠정" : ""}</span>
+          <span class="card-score ${provisional ? "provisional" : ""}" title="${item.price_basis === "peer" ? `해외가 확인 전: ${esc(item.peer_store || "다른 직구몰")} 최저가와 비교한 점수` : provisional ? "해외 평균가 확인 전 잠정 점수" : "추천 점수 (100점)"}">${Number(item.buy_score).toFixed(1)}점${item.price_basis === "peer" ? " · 몰비교" : provisional ? " · 잠정" : ""}</span>
         </div>
         <div class="card-price-sub">${esc(item.currency)} ${Number(item.list_price_fx).toLocaleString()} · ${item.pricing_mode === "ddp" ? "배송·세금 포함" : "세금 별도"}</div>
         <div class="card-cmp">${priceCompareLine(item)}</div>
@@ -781,7 +786,7 @@ async function openWineModal(offerId) {
         <div class="sb-box"><span>세일·평론가·최저 (10)</span><strong>${sb.critic_deal_score ?? "-"}</strong></div>
       </div>
       <p class="small muted" style="margin:8px 0 0">${esc(d.recommendation_reason || "")}</p>
-      ${d.price_verified ? "" : `<p class="small provisional-note">잠정 점수: 아직 해외 평균가가 없어 가격 점수를 중립(국내가가 있으면 그 기준으로 일부만)으로 매겼습니다. 위의 "비비노·도토리 실시간 조회"를 누르거나 잠시 뒤 자동 조회가 끝나면 확정됩니다.</p>`}
+      ${d.price_verified ? "" : d.price_basis === "peer" ? `<p class="small provisional-note">직구몰 비교 점수: 해외 평균가가 아직 없어 같은 와인을 파는 ${esc(d.peer_store || "다른 직구몰")}의 ${d.peer_vintage ? `${d.peer_vintage} 빈티지 ` : ""}최저가(${fmtKrw(d.peer_min_krw)})와 비교해 가격 점수를 매겼습니다 (최대 36점${d.peer_vintage ? ", 다른 빈티지라 60%만 반영" : ""}). 해외가가 확인되면 그 기준으로 바뀝니다.</p>` : `<p class="small provisional-note">잠정 점수: 아직 해외 평균가가 없어 가격 점수를 중립(국내가가 있으면 그 기준으로 일부만)으로 매겼습니다. 위의 "비비노·도토리 실시간 조회"를 누르거나 잠시 뒤 자동 조회가 끝나면 확정됩니다.</p>`}
     </div>
 
     <!-- Price history -->
