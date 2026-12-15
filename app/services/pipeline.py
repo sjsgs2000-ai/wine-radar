@@ -49,7 +49,7 @@ from app.services.enrichment import (
 from app.services.fx import get_cached_fx_rates, refresh_fx_rates
 from app.services.overseas_sync import download_overseas, import_overseas
 from app.services.geography import GeoMatch, geo_from_stored, merge_geo
-from app.services.normalizer import PROMO_BRACKET_RE, normalize_wine
+from app.services.normalizer import PROMO_BRACKET_RE, normalize_wine, peer_match_key
 from app.services.producers import infer_producers, match_producer, same_producer_key
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
@@ -59,6 +59,11 @@ logger = logging.getLogger(__name__)
 KST = timezone(timedelta(hours=9))
 
 _pipeline_lock = asyncio.Lock()
+
+# Store comparison (used when a wine has no overseas price): sold-out prices seen this recently
+# still count, and a neighbouring vintage this close is used when no store has the same one.
+PEER_RECENT_DAYS = 90
+PEER_VINTAGE_SPAN = 2
 
 
 def _now_iso() -> str:
@@ -1661,17 +1666,49 @@ def rescore_all_offers(
     now_iso = _now_iso()
 
     with get_conn() as conn:
+        # Group offers of the same bottle across stores. Stores word one wine differently, so
+        # besides the wine id an order-insensitive name key is used (see peer_match_key).
+        wine_rows = conn.execute(
+            "SELECT id, english_name, canonical_name, vintage, volume_ml, region, sub_region, country FROM wines"
+        ).fetchall()
+        group_of: dict[int, Any] = {}  # wine id -> same-bottle group (vintage included)
+        family_of: dict[int, Any] = {}  # wine id -> same cuvée, any vintage
+        vintage_of: dict[int, int | None] = {}
+        for w in wine_rows:
+            key = peer_match_key(
+                w["english_name"] or w["canonical_name"],
+                w["vintage"],
+                w["volume_ml"],
+                " ".join(x for x in (w["region"], w["sub_region"], w["country"]) if x),
+            )
+            group_of[w["id"]] = key if key else ("wine", w["id"])
+            if key:
+                family_of[w["id"]] = (key[0], key[1], key[3])
+                vintage_of[w["id"]] = key[2]
+
+        # Store-comparison prices: in stock, or sold out but seen in the last PEER_RECENT_DAYS
+        recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=PEER_RECENT_DAYS)).isoformat()
         peer_rows = conn.execute(
             """
-            SELECT wine_id, landed_krw
+            SELECT wine_id, store_code, landed_krw, in_stock
             FROM offers
-            WHERE in_stock = 1
-            ORDER BY wine_id, landed_krw ASC
-            """
+            WHERE landed_krw > 0 AND (in_stock = 1 OR last_seen_at >= ?)
+            ORDER BY landed_krw ASC
+            """,
+            (recent_cutoff,),
         ).fetchall()
-        prices_by_wine: dict[int, list[int]] = {}
+        prices_by_wine: dict[Any, list[int]] = {}  # in-stock prices per bottle group (best-price bonus)
+        # family -> vintage -> store -> cheapest price
+        family_prices: dict[Any, dict[int | None, dict[str, int]]] = {}
         for pr in peer_rows:
-            prices_by_wine.setdefault(pr["wine_id"], []).append(int(pr["landed_krw"]))
+            wid = pr["wine_id"]
+            if pr["in_stock"]:
+                g = group_of.get(wid, ("wine", wid))
+                prices_by_wine.setdefault(g, []).append(int(pr["landed_krw"]))
+            fam = family_of.get(wid)
+            if fam:
+                by_v = family_prices.setdefault(fam, {}).setdefault(vintage_of.get(wid), {})
+                by_v.setdefault(pr["store_code"], int(pr["landed_krw"]))
 
         rows = conn.execute(
             """
@@ -1710,7 +1747,8 @@ def rescore_all_offers(
             benchmark_krw: int | None = None
             benchmark_source: str | None = None
             benchmark_conf: str | None = None
-            peer_prices = prices_by_wine.get(r["wine_id"], [])
+            group = group_of.get(r["wine_id"], ("wine", r["wine_id"]))
+            peer_prices = prices_by_wine.get(group, [])
 
             # Overseas ex-tax benchmark priority: manual Wine-Searcher → pure overseas
             # Vivino median (rejecting KR domestic prices) → legacy fair_price_krw fallback.
@@ -1772,6 +1810,32 @@ def rescore_all_offers(
 
             is_best = bool(len(peer_prices) > 1 and landed.total_landed_krw <= peer_prices[0])
 
+            # Cheapest OTHER store selling the same wine (only scored when there is no overseas
+            # price): the same vintage first, else the nearest vintage within PEER_VINTAGE_SPAN.
+            peer_krw: int | None = None
+            peer_store: str | None = None
+            peer_vintage: int | None = None
+            peer_exact = True
+            fam = family_of.get(r["wine_id"])
+            if fam:
+                my_v = vintage_of.get(r["wine_id"])
+                candidates: list[tuple[int, int, str, int | None]] = []  # (distance, price, store, vintage)
+                for v, stores in family_prices.get(fam, {}).items():
+                    if v == my_v:
+                        dist = 0
+                    elif v is not None and my_v is not None and abs(v - my_v) <= PEER_VINTAGE_SPAN:
+                        dist = abs(v - my_v)
+                    else:
+                        continue
+                    for s, p in stores.items():
+                        if s != r["store_code"]:
+                            candidates.append((dist, p, s, v))
+                if candidates:
+                    dist, peer_krw, peer_code, peer_vintage = min(candidates)
+                    peer_exact = dist == 0
+                    peer_cfg = STORES.get(peer_code)
+                    peer_store = peer_cfg.name if peer_cfg else peer_code
+
             ev = evaluate_offer(
                 landed_krw=landed.total_landed_krw,
                 benchmark_krw=benchmark_krw,
@@ -1791,6 +1855,9 @@ def rescore_all_offers(
                 is_label_damaged=bool(r["is_label_damaged"]),
                 in_stock=bool(r["in_stock"]),
                 benchmark_confidence=benchmark_conf,
+                peer_krw=peer_krw,
+                peer_store=peer_store,
+                peer_vintage=None if peer_exact else peer_vintage,
             )
 
             conn.execute(

@@ -354,6 +354,47 @@ def make_wine_key(name: str, vintage: int | None, volume_ml: int = 750) -> str:
     return f"{stem}-{vtag}{vol_tag}"
 
 
+# Words that differ between store listings of the SAME bottle: house words, classification
+# decoration, the red colour word (white/rosé stay, they change the wine), format words.
+_PEER_STOP = {
+    "chateau", "domaine", "maison", "weingut", "bodegas", "bodega", "tenuta", "cantina", "the",
+    "de", "du", "des", "la", "le", "les", "di", "del", "della", "von", "y", "et", "and",
+    "docg", "doc", "igt", "aoc", "aop", "do", "doca", "ava", "vin", "wine", "vino",
+    "classe", "classee", "1855", "eme", "2eme", "3eme", "4eme", "5eme", "cinquieme",
+    "rouge", "red", "tinto", "rosso", "750ml", "750", "ml", "nv", "bottle",
+}
+_GRAND_CRU_CLASSE_RE = re.compile(r"\b(grand\s+)?cru\s+class[eé]e?s?\b")
+
+
+def peer_match_key(
+    name: str | None,
+    vintage: int | None,
+    volume_ml: int | None,
+    place_words: str = "",
+) -> tuple | None:
+    """Order-insensitive key for spotting the same bottle sold by different stores.
+
+    'Chateau Lynch-Bages 2010' and 'Château Lynch-Bages Pauillac 2010' get the same key:
+    the appellation words (place_words: region, sub-region, country) are taken out of the
+    name but kept as a separate part of the key, and house words and 'Grand Cru Classé'
+    decoration are ignored. Distinct cuvées keep distinct keys because every
+    remaining word must match ('Echo de Lynch-Bages' keeps 'echo'). None when too little is left.
+    """
+    if not name:
+        return None
+    clean = _strip_accents(html.unescape(name)).lower()
+    clean = PROMO_BRACKET_RE.sub(" ", clean)
+    clean = VINTAGE_RE.sub(" ", clean)
+    clean = _GRAND_CRU_CLASSE_RE.sub(" ", clean)
+    clean = re.sub(r"[^a-z0-9]+", " ", clean)
+    places = set(re.sub(r"[^a-z0-9]+", " ", _strip_accents(place_words or "").lower()).split())
+    tokens = frozenset(t for t in clean.split() if len(t) >= 2 and t not in _PEER_STOP and t not in places)
+    if len(tokens) < 2:
+        return None
+    # The place stays in the key, so one producer's Barolo and Barbaresco never merge
+    return (tokens, frozenset(places), int(vintage) if vintage else None, int(volume_ml or 750))
+
+
 def normalize_wine(
     raw_title: str,
     *,
