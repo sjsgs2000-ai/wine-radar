@@ -120,7 +120,7 @@ async function loadSummary() {
   $("#kpi-recommended").textContent = `${k.recommended_count.toLocaleString()}병`;
   $("#kpi-s-grade").textContent = `S등급 강력추천 ${k.s_grade_count.toLocaleString()}병`;
   $("#kpi-compared").textContent = `해외 ${k.benchmarked_count} · 국내 ${k.domestic_matched_count}`;
-  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `해외가 대비 중앙값 ${k.avg_ws_ratio}배` : "비비노 마켓 보정 해외가 기준";
+  $("#kpi-ratio-meta").textContent = k.avg_ws_ratio ? `해외가 대비 중앙값 ${k.avg_ws_ratio}배` : "비비노 순수 해외 중앙값 기준";
   $("#kpi-vintage").textContent = `${k.great_vintage_count.toLocaleString()}병`;
 
   const fx = data.fx_rates || {};
@@ -158,7 +158,8 @@ async function loadSummary() {
 
 /* Country → Region → Sub-region cascading filter (canonical taxonomy from /api/regions) */
 async function loadRegions() {
-  const data = await api("/api/regions");
+  const inStockOnly = $("#filter-instock").checked ? "true" : "false";
+  const data = await api(`/api/regions?in_stock_only=${inStockOnly}`);
   state.regionsData = data;
   const cSel = $("#filter-country");
   const cur = cSel.value;
@@ -168,7 +169,7 @@ async function loadRegions() {
       .map((c) => `<option value="${esc(c.country)}">${esc(c.label)} (${c.cnt})</option>`)
       .join("") +
     (data.unknown_count ? `<option value="__unknown__">산지 미확인 (${data.unknown_count})</option>` : "");
-  cSel.value = data.countries.some((c) => c.country === cur) || cur === "__unknown__" ? cur : "";
+  cSel.value = data.countries.some((c) => c.country === cur) || (cur === "__unknown__" && data.unknown_count > 0) ? cur : "";
   populateRegionOptions();
 }
 
@@ -1087,7 +1088,6 @@ function initEvents() {
     "#filter-sort",
     "#filter-grade",
     "#filter-max-price",
-    "#filter-instock",
     "#filter-instant",
     "#filter-vintage94",
     "#filter-domestic",
@@ -1100,13 +1100,18 @@ function initEvents() {
     });
   });
 
-  $("#btn-reset-filters").addEventListener("click", () => {
+  $("#filter-instock").addEventListener("change", async () => {
+    state.offset = 0;
+    await loadRegions();
+    await loadRecommendations();
+  });
+
+  $("#btn-reset-filters").addEventListener("click", async () => {
     $("#filter-q").value = "";
     $("#filter-store").value = "";
     $("#filter-country").value = "";
     $("#filter-region").value = "";
     $("#filter-subregion").value = "";
-    populateRegionOptions();
     $("#filter-type").value = "";
     $("#filter-grade").value = "";
     $("#filter-max-price").value = "";
@@ -1118,7 +1123,8 @@ function initEvents() {
     $("#filter-benchmarked").checked = false;
     $("#filter-wishlist").checked = false;
     state.offset = 0;
-    loadRecommendations();
+    await loadRegions();
+    await loadRecommendations();
   });
 
   $("#modal-close").addEventListener("click", () => $("#wine-modal").classList.add("hidden"));

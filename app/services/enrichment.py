@@ -11,13 +11,14 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
-import time
 from dataclasses import dataclass, field, asdict
 import html as html_lib
 import json
 import logging
+import random
 import re
 import statistics
+import time
 import unicodedata
 from typing import Any
 from urllib.parse import quote_plus
@@ -36,13 +37,9 @@ from app.services.domestic_prices import (
 
 logger = logging.getLogger(__name__)
 
-# Outcome counts of Vivino lookups in this process (printed by `cli enrich`)
+# Vivino CloudFront WAF blocks bursts with 403/429: enforce single-threaded pacing and pause on refusal.
 VIVINO_STATS: collections.Counter[str] = collections.Counter()
-VIVINO_MISSES: list[str] = []  # a few names that found results but no matching wine
-
-# Vivino refuses (403/429) quick bursts of automated searches. Lookups therefore go one
-# at a time with a pause between them, and after a refusal we stop asking for a while.
-_vivino_locks: dict[int, asyncio.Lock] = {}  # one per event loop (the CLI runs several)
+_vivino_locks: dict[int, asyncio.Lock] = {}
 _vivino_last = 0.0
 _vivino_paused_until = 0.0
 
@@ -57,19 +54,33 @@ def _pause_vivino() -> None:
     logger.warning("Vivino refused a lookup; pausing Vivino lookups for %d minutes", VIVINO_PAUSE_MINUTES)
 
 
+def reset_vivino_state() -> None:
+    """Reset Vivino rate-limit state and stats (used in tests and batch CLI entrypoints)."""
+    global _vivino_last, _vivino_paused_until
+    _vivino_last = 0.0
+    _vivino_paused_until = 0.0
+    VIVINO_STATS.clear()
+
+
 @contextlib.asynccontextmanager
 async def _vivino_slot():
-    """One Vivino request at a time, at least VIVINO_MIN_INTERVAL seconds apart."""
+    """Serialize Vivino requests inside a polite interval and check pause state inside the lock."""
     global _vivino_last
     lock = _vivino_locks.setdefault(id(asyncio.get_running_loop()), asyncio.Lock())
     async with lock:
-        wait = _vivino_last + VIVINO_MIN_INTERVAL - time.monotonic()
+        if vivino_paused():
+            VIVINO_STATS["skipped_paused"] += 1
+            yield False
+            return
+        min_gap = VIVINO_MIN_INTERVAL + random.uniform(0.0, 0.7 if VIVINO_MIN_INTERVAL > 0 else 0.0)
+        wait = _vivino_last + min_gap - time.monotonic()
         if wait > 0:
             await asyncio.sleep(wait)
         try:
-            yield
+            yield True
         finally:
             _vivino_last = time.monotonic()
+
 
 MULTI_BOTTLE_CASE_RE = re.compile(
     r"\b(?:case\s+of|pack\s+of|set\s+of|coffret|assortment|vertical|\d+\s*[x×]\s*(?:75|750|375|1500)|(?:3|6|12)\s*bottles?)\b",
@@ -78,7 +89,15 @@ MULTI_BOTTLE_CASE_RE = re.compile(
 MAGNUM_RE = re.compile(r"\b(?:magnum|1\.5\s*l|1500\s*ml|150\s*cl)\b", re.I)
 DOUBLE_MAG_RE = re.compile(r"\b(?:double\s*magnum|jeroboam|3\s*l|3000\s*ml|6\s*l|imperial|methuselah)\b", re.I)
 HALF_RE = re.compile(r"\b(?:half\s*bottle|demi|375\s*ml|37\.5\s*cl|0\.375\s*l)\b", re.I)
-VINTAGE_RE = re.compile(r"\b(19[5-9]\d|20[0-2]\d)\b")
+VINTAGE_RE = re.compile(r"\b(19[0-9]\d|20[0-2]\d)\b")
+VIVINO_WINE_ID_RE = re.compile(r"/w/(\d+)")
+
+
+def extract_vivino_wine_id(url: str | None) -> int | None:
+    if not url:
+        return None
+    m = VIVINO_WINE_ID_RE.search(url)
+    return int(m.group(1)) if m else None
 
 
 @dataclass
@@ -105,6 +124,9 @@ class EnrichmentData:
     vivino_rating: float | None = None
     vivino_ratings_count: int | None = None
     vivino_url: str | None = None
+    vivino_wine_id: int | None = None
+    vivino_vintage_id: int | None = None
+    vivino_vintages: dict[int, int] = field(default_factory=dict)  # year (0 for NV) -> vintage_id
     vivino_price_usd: float | None = None
     vivino_market_country: str | None = None
     vivino_price_basis: str | None = None
@@ -143,16 +165,11 @@ class EnrichmentData:
     dailyshot_prices: list[Any] | None = None
 
 
-# Vivino shows retail prices of the visitor's market. Convert them to a comparable
-# overseas ex-tax price (the README's documented rules):
-#  - US market, non-US wine: 3-tier import margin → x0.82
-#  - EU / UK markets: remove 20% VAT → ÷1.20
-#  - KR market: Korean retail already includes Korean liquor taxes → not an overseas price
+# Overseas Vivino market prices are used directly (x1.0) without tax/margin distortion;
+# only Korean-market prices (tax-included local retail) are excluded as overseas benchmarks.
 EU_UK_MARKETS = {
     "FR", "DE", "IT", "ES", "PT", "NL", "BE", "AT", "IE", "DK", "SE", "FI", "GB", "UK", "CH", "LU",
 }
-US_IMPORT_MARGIN_FACTOR = 0.82
-EU_VAT_DIVISOR = 1.20
 
 
 def adjust_vivino_price_usd(
@@ -163,25 +180,14 @@ def adjust_vivino_price_usd(
     mc = (market_country or "US").upper()
     if mc == "KR":
         return None
-    if mc == "US":
-        is_us_wine = (wine_country or "").strip().lower() in ("usa", "united states", "미국")
-        return round(price_usd * (1.0 if is_us_wine else US_IMPORT_MARGIN_FACTOR), 2)
-    if mc in EU_UK_MARKETS:
-        return round(price_usd / EU_VAT_DIVISOR, 2)
-    return round(price_usd, 2)
+    return round(float(price_usd), 2)
 
 
 def describe_vivino_adjustment(market_country: str | None, wine_country: str | None) -> str:
     mc = (market_country or "US").upper()
     if mc == "KR":
         return "한국 마켓 가격(국내 세금 포함)이라 해외가로 사용하지 않음"
-    if mc == "US":
-        if (wine_country or "").strip().lower() in ("usa", "united states", "미국"):
-            return "미국 마켓 · 미국 와인 → 보정 없음"
-        return "미국 마켓 · 수입 유통마진 보정 ×0.82"
-    if mc in EU_UK_MARKETS:
-        return f"{mc} 마켓 · 부가세 20% 제외 ÷1.20"
-    return f"{mc} 마켓 · 보정 없음"
+    return f"{mc} 마켓 · 비비노 해외 중앙값 그대로"
 
 
 def _norm_tokens(text: str) -> set[str]:
@@ -240,10 +246,20 @@ def _clean_vivino_query_no_vintage(english_name: str) -> str:
     q = VINTAGE_RE.sub(" ", q)
     q = re.sub(r"['\"()\[\],·]+", " ", q)
     q = re.sub(r"\b(750ml|1500ml|375ml|5eme|2eme|3eme|4eme|classe|docg|doc|aoc|aop)\b", " ", q, flags=re.I)
-    q = re.sub(r"\s+", " ", q).strip()
-    if len(q) < 4:
-        return ""
-    return " ".join(q.split()[:7])
+    tokens: list[str] = []
+    seen_lower: set[str] = set()
+    for tok in q.split():
+        low = tok.lower()
+        if tokens and low == tokens[-1].lower():
+            continue
+        if len(tokens) >= 2 and low in seen_lower and low not in ("de", "la", "le"):
+            continue
+        seen_lower.add(low)
+        tokens.append(tok)
+        if len(tokens) >= 7:
+            break
+    cleaned = " ".join(tokens).strip()
+    return cleaned if len(cleaned) >= 4 else ""
 
 
 def _scale_to_750ml(title: str, raw_price: float) -> tuple[float | None, str]:
@@ -306,6 +322,7 @@ async def extract_store_page_metadata(
         m_vurl = re.search(r"(https?://(?:www\.)?vivino\.com/[^\s\"'<>]+/w/\d+[^\s\"'<>]*)", body)
         if m_vurl:
             data.vivino_url = m_vurl.group(1)
+            data.vivino_wine_id = extract_vivino_wine_id(data.vivino_url)
         for pat, attr in (
             (r"(?:로버트\s*파커[^0-9]{0,25}|RP\s*):?\s*(\d{2,3})\b", "rp_score"),
             (r"(?:제임스\s*서클링[^0-9]{0,25}|JS\s*):?\s*(\d{2,3})\b", "js_score"),
@@ -406,33 +423,15 @@ def _weighted_median(pairs: list[tuple[float, float]]) -> float:
     return pairs[-1][0]
 
 
-def _compute_robust_all_vintage_usd(
-    same_wine_items: list[dict],
+def _compute_robust_entries_usd(
+    entries: list[tuple[int | None, float]],
     target_vintage: int | None,
-    fx_rates: dict[str, float],
+    *,
+    prefix: str = "비비노",
 ) -> tuple[float | None, str, str | None]:
-    """Vintage-aware overseas price from the per-vintage Vivino quotes of ONE wine.
-
-    Returns (usd, basis, confidence) where confidence is high | medium | low.
-
-    1. One quote per vintage (median if a vintage appears twice).
-    2. Drop flat outlier prices: the same amount on 3+ vintages that is far from the other
-       vintages' median is one seller's listing, not a market.
-    3. Keep the target's era (recent targets ignore collector old vintages and vice versa).
-    4. The exact vintage wins when the neighbouring vintages agree with it; otherwise a
-       median weighted by vintage distance (closer vintages count more) is used.
-    """
-    per_year: dict[int | None, list[float]] = {}
-    for it in same_wine_items:
-        p_usd = _extract_single_match_usd_price(it, fx_rates)
-        if not p_usd or p_usd < 5.0:
-            continue
-        yr_raw = (it.get("vintage") or {}).get("year")
-        yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
-        per_year.setdefault(yr, []).append(p_usd)
-    if not per_year:
+    """Compute a robust vintage-aware USD price from deduplicated (year, usd) pairs."""
+    if not entries:
         return None, "", None
-    entries = [(yr, statistics.median(v)) for yr, v in per_year.items()]
 
     # 2. flat-price listings
     by_amount: dict[float, int] = {}
@@ -482,13 +481,13 @@ def _compute_robust_all_vintage_usd(
 
     if exact is not None:
         if nb is None:
-            return round(exact, 2), f"비비노 {label_year} 시세 (비교 빈티지 없음){note}", "low"
+            return round(exact, 2), f"{prefix} {label_year} 시세 (비교 빈티지 없음){note}", "low"
         lo, hi = EXACT_AGREEMENT_BAND
         if lo * nb <= exact <= hi * nb:
             conf = "high" if len(neighbours) >= 2 else "medium"
-            return round(exact, 2), f"비비노 {label_year} 시세 (주변 {len(neighbours)}개 빈티지와 일치){note}", conf
+            return round(exact, 2), f"{prefix} {label_year} 시세 (주변 {len(neighbours)}개 빈티지와 일치){note}", conf
         blended = _weighted_median([(exact, 1.0)] + [(p, 1.0 / (1.0 + distance(y) / 3.0)) for y, p in neighbours])
-        return round(blended, 2), f"비비노 빈티지 가중 중앙값 ({label_year} 시세가 주변과 차이 큼){note}", "low"
+        return round(blended, 2), f"{prefix} 빈티지 가중 중앙값 ({label_year} 시세가 주변과 차이 큼){note}", "low"
 
     if nb is None:
         return None, "", None
@@ -502,7 +501,282 @@ def _compute_robust_all_vintage_usd(
         conf = "low"
     nearest = min(neighbours, key=lambda e: distance(e[0]))[0]
     near_txt = f", 가장 가까운 {nearest}년" if nearest else ""
-    return round(nb, 2), f"비비노 빈티지 가중 중앙값 ({n}개 빈티지{near_txt}){note}", conf
+    return round(nb, 2), f"{prefix} 빈티지 가중 중앙값 ({n}개 빈티지{near_txt}){note}", conf
+
+
+def _compute_robust_all_vintage_usd(
+    same_wine_items: list[dict],
+    target_vintage: int | None,
+    fx_rates: dict[str, float],
+) -> tuple[float | None, str, str | None]:
+    """Vintage-aware overseas price from the per-vintage Vivino quotes of ONE wine."""
+    per_year: dict[int | None, list[float]] = {}
+    for it in same_wine_items:
+        p_usd = _extract_single_match_usd_price(it, fx_rates)
+        if not p_usd or p_usd < 5.0:
+            continue
+        yr_raw = (it.get("vintage") or {}).get("year")
+        yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
+        per_year.setdefault(yr, []).append(p_usd)
+    if not per_year:
+        return None, "", None
+    entries = [(yr, statistics.median(v)) for yr, v in per_year.items()]
+    return _compute_robust_entries_usd(entries, target_vintage, prefix="비비노")
+
+
+def parse_vivino_wine_page(html_body: str, wine_id: int) -> dict[str, Any] | None:
+    """Extract wine_id -> vintage_ids mapping & metadata from window.__PRELOADED_STATE__.winePageInformation."""
+    marker = "window.__PRELOADED_STATE__.winePageInformation"
+    idx = (html_body or "").find(marker)
+    if idx < 0:
+        return None
+    eq = html_body.find("=", idx + len(marker))
+    if eq < 0:
+        return None
+    brace = html_body.find("{", eq)
+    if brace < 0:
+        return None
+    try:
+        info, _ = json.JSONDecoder().raw_decode(html_body, brace)
+    except ValueError:
+        return None
+    if not isinstance(info, dict):
+        return None
+
+    v_obj = info.get("vintage") or {}
+    wine_obj = info.get("wine") or v_obj.get("wine") or {}
+    wid = int(wine_obj.get("id") or wine_id)
+
+    vintages: dict[int, int] = {}
+    raw_list = (
+        wine_obj.get("vintages")
+        or info.get("vintages")
+        or (v_obj.get("wine") or {}).get("vintages")
+        or []
+    )
+    for item in [*raw_list, v_obj]:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        yr_raw = item.get("year")
+        yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else 0
+        vintages.setdefault(yr, int(item["id"]))
+
+    stats = wine_obj.get("statistics") or v_obj.get("statistics") or {}
+    rating = stats.get("wine_ratings_average") or stats.get("ratings_average")
+    count = stats.get("wine_ratings_count") or stats.get("ratings_count")
+
+    seo_name = wine_obj.get("seo_name") or v_obj.get("seo_name")
+    vivino_url = f"https://www.vivino.com/{seo_name}/w/{wid}" if seo_name else f"https://www.vivino.com/w/{wid}"
+
+    winery_obj = wine_obj.get("winery") or {}
+    region_obj = wine_obj.get("region") or {}
+    country_obj = region_obj.get("country") or {}
+    raw_grapes = (wine_obj.get("style") or {}).get("grapes") or []
+    grapes = ", ".join(
+        str(g.get("name")).strip() for g in raw_grapes if isinstance(g, dict) and g.get("name")
+    )[:120] or None
+    img_loc = str((v_obj.get("image") or {}).get("location") or "").strip()
+
+    return {
+        "vivino_wine_id": wid,
+        "vintages": vintages,
+        "vivino_url": vivino_url,
+        "vivino_rating": round(float(rating), 2) if rating and float(rating) > 0 else None,
+        "vivino_ratings_count": int(count) if count is not None else None,
+        "producer": str(winery_obj.get("name")).strip() if winery_obj.get("name") else None,
+        "region": str(region_obj.get("name")) if region_obj.get("name") else None,
+        "country": str(country_obj.get("name")) if country_obj.get("name") else None,
+        "grapes": grapes,
+        "image_url": (f"https:{img_loc}" if img_loc.startswith("//") else img_loc) or None,
+    }
+
+
+async def fetch_vivino_wine_vintages(client: httpx.AsyncClient, wine_id: int) -> dict[str, Any] | None:
+    """Stage 1b: Fetch a Vivino /w/{wine_id} page once to map every vintage year to its vintage_id."""
+    if vivino_paused():
+        VIVINO_STATS["skipped_paused"] += 1
+        return None
+    url = f"https://www.vivino.com/w/{int(wine_id)}"
+    try:
+        async with _vivino_slot() as allowed:
+            if not allowed:
+                return None
+            resp = await client.get(
+                url,
+                timeout=16.0,
+                headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+            )
+        if resp.status_code in (403, 429):
+            VIVINO_STATS[f"http_{resp.status_code}"] += 1
+            _pause_vivino()
+            return None
+        if resp.status_code != 200:
+            VIVINO_STATS[f"http_{resp.status_code}"] += 1
+            return None
+        VIVINO_STATS["wine_page_ok"] += 1
+        return parse_vivino_wine_page(resp.text, int(wine_id))
+    except Exception as exc:
+        logger.debug("Vivino wine page failed (%s): %s", wine_id, exc)
+        return None
+
+
+def parse_vivino_prices_response(
+    payload: dict[str, Any], fx_rates: dict[str, float]
+) -> tuple[dict[int, dict[str, Any]], str | None]:
+    """Parse batched GET /api/prices response -> ({vintage_id: {year, median_usd, price_usd}}, market_country)."""
+    prices_root = (payload or {}).get("prices") or {}
+    if not isinstance(prices_root, dict):
+        return {}, None
+    market = prices_root.get("market") or {}
+    mc = str(market.get("country") or "").upper() or None
+    if mc == "KR":
+        return {}, "KR"
+
+    usd_rate = float(fx_rates.get("USD", 1380.0))
+    market_cur = str((market.get("currency") or {}).get("code") or "USD").upper()
+
+    def _to_usd(amount: Any, cur_code: str | None) -> float | None:
+        try:
+            amt = float(amount or 0)
+        except (TypeError, ValueError):
+            return None
+        if amt <= 0:
+            return None
+        cur = str(cur_code or market_cur).upper()
+        if cur == "USD":
+            return amt
+        cur_rate = float(fx_rates.get(cur, usd_rate))
+        return (amt * cur_rate) / usd_rate if usd_rate > 0 else amt
+
+    out: dict[int, dict[str, Any]] = {}
+    vmap = prices_root.get("vintages") or {}
+    if not isinstance(vmap, dict):
+        return {}, mc
+
+    for vid_key, entry in vmap.items():
+        if not isinstance(entry, dict):
+            continue
+        v_obj = entry.get("vintage") or {}
+        vid_raw = v_obj.get("id") or vid_key
+        if not str(vid_raw).isdigit():
+            continue
+        vid = int(vid_raw)
+        yr_raw = v_obj.get("year")
+        yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
+
+        med_obj = entry.get("median") or {}
+        median_usd = _to_usd(med_obj.get("amount"), market_cur) if isinstance(med_obj, dict) else None
+
+        price_obj = entry.get("price") or {}
+        price_usd: float | None = None
+        if isinstance(price_obj, dict) and price_obj:
+            p_cur = str((price_obj.get("currency") or {}).get("code") or market_cur).upper()
+            amt_usd = float(price_obj.get("amount_in_usd") or 0)
+            if amt_usd > 0 and not float(price_obj.get("unit_amount") or 0):
+                raw_usd: float | None = amt_usd
+            else:
+                unit_amt = float(price_obj.get("unit_amount") or 0)
+                raw_amt = float(price_obj.get("amount") or 0)
+                raw_usd = _to_usd(unit_amt if unit_amt > 0 else raw_amt, p_cur)
+            if raw_usd and raw_usd > 0:
+                vol = int((price_obj.get("bottle_type") or {}).get("volume_ml") or 750)
+                if vol == 1500:
+                    raw_usd *= 0.5
+                elif vol == 375:
+                    raw_usd *= 2.0
+                price_usd = raw_usd
+
+        out[vid] = {
+            "vintage_id": vid,
+            "year": yr,
+            "median_usd": round(median_usd, 2) if median_usd else None,
+            "price_usd": round(price_usd, 2) if price_usd else None,
+        }
+    return out, mc
+
+
+async def fetch_vivino_batch_prices(
+    client: httpx.AsyncClient,
+    vintage_ids: list[int],
+    fx_rates: dict[str, float],
+) -> tuple[dict[int, dict[str, Any]], str | None]:
+    """Stage 2: Fetch official Vivino market medians for up to ~35-50 vintage_ids in ONE JSON request."""
+    vids = [int(v) for v in dict.fromkeys(vintage_ids) if v]
+    if not vids:
+        return {}, None
+    if vivino_paused():
+        VIVINO_STATS["skipped_paused"] += 1
+        return {}, None
+
+    params = [("vintage_ids[]", str(v)) for v in vids]
+    try:
+        async with _vivino_slot() as allowed:
+            if not allowed:
+                return {}, None
+            resp = await client.get(
+                "https://www.vivino.com/api/prices",
+                params=params,
+                timeout=16.0,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept": "application/json",
+                    "Accept-Language": "en-US,en;q=0.9",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
+            )
+        if resp.status_code in (403, 429):
+            VIVINO_STATS[f"http_{resp.status_code}"] += 1
+            _pause_vivino()
+            return {}, None
+        if resp.status_code != 200:
+            VIVINO_STATS[f"http_{resp.status_code}"] += 1
+            return {}, None
+        VIVINO_STATS["prices_api_ok"] += 1
+        return parse_vivino_prices_response(resp.json(), fx_rates)
+    except Exception as exc:
+        logger.debug("Vivino batch prices failed: %s", exc)
+        return {}, None
+
+
+def select_api_median_price(
+    priced_entries: list[tuple[int | None, float | None, float | None]],
+    target_vintage: int | None,
+) -> tuple[float | None, str, str | None, str | None]:
+    """Pick pure overseas USD price from Stage 2 /api/prices rows (year, median_usd, price_usd).
+
+    Returns (usd, basis, confidence, source_code). Prefers Vivino's official market median.
+    """
+    valid_meds: list[tuple[int | None, float]] = []
+    valid_prices: list[tuple[int | None, float]] = []
+    for yr, med, pr in priced_entries:
+        if med and med >= 5.0:
+            valid_meds.append((yr, float(med)))
+        if pr and pr >= 5.0:
+            valid_prices.append((yr, float(pr)))
+
+    label_year = f"{target_vintage} 빈티지" if target_vintage else "NV"
+    if target_vintage is not None:
+        exact_med = next((m for y, m in valid_meds if y == target_vintage), None)
+    else:
+        exact_med = next((m for y, m in valid_meds if y is None or y == 0), None)
+    if exact_med:
+        return round(exact_med, 2), f"비비노 {label_year} 공식 해외 중앙값", "high", "vivino_api_median"
+
+    if valid_meds:
+        usd, basis, conf = _compute_robust_entries_usd(
+            valid_meds, target_vintage, prefix="비비노 공식 해외 중앙값"
+        )
+        if usd:
+            return usd, basis, conf or "medium", "vivino_api_median"
+
+    if valid_prices:
+        usd, basis, conf = _compute_robust_entries_usd(
+            valid_prices, target_vintage, prefix="비비노"
+        )
+        if usd:
+            return usd, basis, conf, "vivino_api_price"
+
+    return None, "", None, None
 
 
 async def fetch_vivino_enrichment(
@@ -513,7 +787,7 @@ async def fetch_vivino_enrichment(
     fx_rates: dict[str, float],
     producer: str | None = None,
 ) -> tuple[EnrichmentData, ReferenceQuote | None]:
-    """Query Vivino WITHOUT vintage to collect all vintages of the exact same wine & compute stable median price."""
+    """Query Vivino WITHOUT vintage to collect wine_id/vintages & compute stable overseas median price."""
     data = EnrichmentData()
     search_q = _clean_vivino_query_no_vintage(english_name)
     if not search_q:
@@ -522,30 +796,33 @@ async def fetch_vivino_enrichment(
     if vivino_paused():
         VIVINO_STATS["skipped_paused"] += 1
         return data, None
+
     url = f"https://www.vivino.com/search/wines?q={quote_plus(search_q)}"
     try:
-        async with _vivino_slot():
+        async with _vivino_slot() as allowed:
+            if not allowed:
+                return data, None
             resp = await client.get(
                 url,
                 timeout=14.0,
                 headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
             )
+        if resp.status_code in (403, 429):
+            VIVINO_STATS[f"http_{resp.status_code}"] += 1
+            _pause_vivino()
+            return data, None
         if resp.status_code != 200:
             VIVINO_STATS[f"http_{resp.status_code}"] += 1
-            if resp.status_code in (403, 429):
-                # Vivino is refusing: respect it and stop asking for a while
-                _pause_vivino()
             return data, None
+        VIVINO_STATS["search_ok"] += 1
         body = resp.text
     except Exception as exc:
-        VIVINO_STATS["http_error"] += 1
         logger.debug("Vivino lookup failed (%s): %s", search_q, exc)
         return data, None
 
     matches, market_country = _extract_vivino_matches(body)
     data.vivino_market_country = market_country
     if not matches:
-        VIVINO_STATS["no_results"] += 1
         return data, None
 
     q_tokens = _norm_tokens(english_name)
@@ -604,14 +881,18 @@ async def fetch_vivino_enrichment(
             score_by_wine_id[wid_int] = f1
 
     if not grouped_by_wine_id:
-        VIVINO_STATS["no_name_match"] += 1
-        if len(VIVINO_MISSES) < 25:
-            top = (matches[0].get("vintage") or {}) if matches else {}
-            VIVINO_MISSES.append(f"{english_name!r} | producer={producer!r} | vivino top={top.get('name')!r}")
         return data, None
 
     best_wid = max(score_by_wine_id, key=lambda k: score_by_wine_id[k])
     same_wine_items = grouped_by_wine_id[best_wid]
+    data.vivino_wine_id = best_wid
+
+    for it in same_wine_items:
+        vi = it.get("vintage") or {}
+        if vi.get("id"):
+            yr_raw = vi.get("year")
+            yr_key = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else 0
+            data.vivino_vintages.setdefault(yr_key, int(vi["id"]))
 
     # Pick representative match (prefer exact vintage for link/image if present, else highest review count)
     rep = same_wine_items[0]
@@ -620,6 +901,9 @@ async def fetch_vivino_enrichment(
             if str((it.get("vintage") or {}).get("year")) == str(vintage):
                 rep = it
                 break
+    target_key = int(vintage) if vintage else 0
+    if target_key in data.vivino_vintages:
+        data.vivino_vintage_id = data.vivino_vintages[target_key]
 
     v = rep.get("vintage") or {}
     stats = v.get("statistics") or {}
@@ -664,7 +948,6 @@ async def fetch_vivino_enrichment(
 
     # Compute robust all-vintage median overseas price across all matched vintages of this exact wine_id
     usd_price, price_basis, price_conf = _compute_robust_all_vintage_usd(same_wine_items, vintage, fx_rates)
-    VIVINO_STATS["priced" if usd_price else "matched_no_price"] += 1
     quote_obj: ReferenceQuote | None = None
     if usd_price:
         data.vivino_price_usd = usd_price
@@ -675,7 +958,7 @@ async def fetch_vivino_enrichment(
         adj_usd = adjust_vivino_price_usd(usd_price, mc, wine_country)
         if adj_usd:
             quote_obj = ReferenceQuote(
-                source_code="vivino_all_vintage_median",
+                source_code="vivino_overseas_median",
                 label=f"{price_basis} ({mc})",
                 market_country=mc,
                 currency="USD",
@@ -750,6 +1033,12 @@ async def enrich_wine_record(
         combined.vivino_ratings_count = viv_data.vivino_ratings_count
     if viv_data.vivino_url and not combined.vivino_url:
         combined.vivino_url = viv_data.vivino_url
+    if viv_data.vivino_wine_id:
+        combined.vivino_wine_id = viv_data.vivino_wine_id
+    if viv_data.vivino_vintage_id:
+        combined.vivino_vintage_id = viv_data.vivino_vintage_id
+    if viv_data.vivino_vintages:
+        combined.vivino_vintages = dict(viv_data.vivino_vintages)
     if viv_data.vivino_price_usd:
         combined.vivino_price_usd = viv_data.vivino_price_usd
         combined.vivino_price_basis = viv_data.vivino_price_basis

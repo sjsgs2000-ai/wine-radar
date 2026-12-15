@@ -17,8 +17,9 @@ from app.services.overseas_sync import download_overseas, export_overseas, impor
 from app.services.pipeline import (
     backfill_wine_metadata_and_vintages,
     rescore_all_offers,
-    run_enrichment_backlog,
     run_collection_pipeline,
+    run_enrichment_backlog,
+    run_vivino_two_stage_sync,
 )
 
 
@@ -36,6 +37,12 @@ def main() -> None:
     p_enrich = sub.add_parser("enrich", help="Look up overseas prices for wines that still have none")
     p_enrich.add_argument("--batch", type=int, default=60, help="Wines per batch")
     p_enrich.add_argument("--rounds", type=int, default=1, help="Number of batches (0 = until done)")
+
+    p_vsync = sub.add_parser("vivino-sync", help="Two-stage overseas Vivino ID discovery + batched /api/prices sync")
+    p_vsync.add_argument("--harvest-store-limit", type=int, default=80, help="Max DirectWine pages to harvest Vivino URLs from")
+    p_vsync.add_argument("--wine-pages", type=int, default=20, help="Max /w/{wine_id} pages to expand into vintage IDs")
+    p_vsync.add_argument("--searches", type=int, default=15, help="Max unique /search/wines queries for unmatched wines")
+    p_vsync.add_argument("--price-batches", type=int, default=12, help="Max batched /api/prices requests")
 
     p_oexp = sub.add_parser("overseas-export", help="Write overseas Vivino prices to a JSON file (overseas server)")
     p_oexp.add_argument("--out", required=True)
@@ -80,8 +87,18 @@ def main() -> None:
             if res.get("status") != "ok" or (args.rounds and n >= args.rounds):
                 break
             if vivino_paused():
-                print("Vivino refused lookups; stopping for now (the next run continues).")
+                print("Vivino paused lookups; stopping early (next run resumes cleanly).")
                 break
+    elif args.command == "vivino-sync":
+        res = asyncio.run(
+            run_vivino_two_stage_sync(
+                harvest_store_limit=args.harvest_store_limit,
+                wine_page_limit=args.wine_pages,
+                search_limit=args.searches,
+                price_batches=args.price_batches,
+            )
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "overseas-export":
         prev = None
         if args.merge and Path(args.merge).is_file():

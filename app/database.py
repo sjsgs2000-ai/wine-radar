@@ -50,6 +50,8 @@ CREATE TABLE IF NOT EXISTS wines (
     vivino_rating REAL,
     vivino_ratings_count INTEGER,
     vivino_url TEXT,
+    vivino_wine_id INTEGER,
+    vivino_vintage_id INTEGER,
     vivino_price_usd REAL,
     vivino_price_krw INTEGER,
     vivino_market_country TEXT,
@@ -279,9 +281,21 @@ CREATE TABLE IF NOT EXISTS collection_runs (
     items_enriched INTEGER NOT NULL DEFAULT 0,
     error_message TEXT
 );
+
+CREATE TABLE IF NOT EXISTS vivino_wine_vintages (
+    vivino_wine_id INTEGER NOT NULL,
+    vintage_year INTEGER NOT NULL,
+    vivino_vintage_id INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (vivino_wine_id, vintage_year)
+);
+
+CREATE INDEX IF NOT EXISTS idx_vivino_vintages_vid ON vivino_wine_vintages(vivino_vintage_id);
 """
 
 WINE_MIGRATION_COLUMNS = [
+    ("vivino_wine_id", "INTEGER"),
+    ("vivino_vintage_id", "INTEGER"),
     ("vivino_market_country", "TEXT"),
     ("fair_price_krw", "INTEGER"),
     ("fair_price_source", "TEXT"),
@@ -345,6 +359,7 @@ def init_db(db_path: Path | None = None) -> Path:
 
         conn.execute("CREATE INDEX IF NOT EXISTS idx_wines_sub_region ON wines(sub_region)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_wines_country ON wines(country)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_wines_vivino_wid ON wines(vivino_wine_id)")
         conn.commit()
     finally:
         conn.close()

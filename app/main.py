@@ -251,7 +251,7 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="WineRadar v3.0 — 와인 직구 구매 추천 & 국내가 비교 플랫폼",
-    description="10개 와인 직구대행 사이트 실구매가 + 국내 실구매가(직접입력·도토리, 비교용) + 비비노 마켓 보정 해외가 + 산지별 빈티지 차트 + 실시간 가격변동·공구 알림",
+    description="10개 와인 직구대행 사이트 실구매가 + 국내 실구매가(직접입력·도토리, 비교용) + 비비노 순수 해외 중앙값 + 산지별 빈티지 차트 + 실시간 가격변동·공구 알림",
     version="3.0.0",
     lifespan=lifespan,
 )
@@ -416,7 +416,7 @@ def health() -> dict[str, Any]:
         "scheduler_active": scheduler.running,
         "next_daily_run_kst": next_run,
         "enrichment_backlog": enrichment_backlog_counts(),
-        "pricing_engine": "비비노 마켓 보정 해외가 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트(15점)",
+        "pricing_engine": "비비노 순수 해외 중앙값 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트(15점)",
     }
 
 
@@ -526,7 +526,7 @@ def get_summary() -> dict[str, Any]:
         "last_run": dict(last_run) if last_run else None,
         "next_daily_run_kst": next_run,
         "daily_schedule_kst": f"{DAILY_COLLECT_HOUR:02d}:{DAILY_COLLECT_MINUTE:02d} KST",
-        "pricing_engine": "비비노 마켓 보정 해외가 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트",
+        "pricing_engine": "비비노 순수 해외 중앙값 + 국내 실구매가(직접입력·도토리, 비교용) + 빈티지 차트",
     }
 
 

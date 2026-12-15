@@ -38,6 +38,10 @@ OVERSEAS_SYNC_HOURS = int(os.getenv("OVERSEAS_SYNC_HOURS", "6"))
 VIVINO_MIN_INTERVAL = float(os.getenv("VIVINO_MIN_INTERVAL", "3"))
 VIVINO_PAUSE_MINUTES = int(os.getenv("VIVINO_PAUSE_MINUTES", "60"))
 ENRICH_SKIP_DOMESTIC = os.getenv("ENRICH_SKIP_DOMESTIC", "").lower() in ("1", "true", "yes")
+# Vivino CloudFront WAF refuses rapid bursts: pace requests single-threaded and stop on 403/429
+VIVINO_MIN_INTERVAL = float(os.getenv("VIVINO_MIN_INTERVAL", "4.0"))
+VIVINO_PAUSE_MINUTES = int(os.getenv("VIVINO_PAUSE_MINUTES", "60"))
+VIVINO_PRICE_BATCH_SIZE = int(os.getenv("VIVINO_PRICE_BATCH_SIZE", "35"))
 
 # Security: token required for state-changing API calls (unset = private network only)
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
