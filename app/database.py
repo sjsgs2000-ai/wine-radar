@@ -78,6 +78,9 @@ CREATE TABLE IF NOT EXISTS wines (
     enrich_next_at TEXT,
     domestic_ref_min_krw INTEGER,
     domestic_ref_max_krw INTEGER,
+    shop_price_usd REAL,
+    shop_price_confidence TEXT,
+    shop_price_note TEXT,
     rp_score INTEGER,
     js_score INTEGER,
     ws_critic_score INTEGER,
@@ -187,6 +190,32 @@ CREATE TABLE IF NOT EXISTS vinobot_catalog (
     price_updated TEXT,
     url TEXT,
     synced_at TEXT NOT NULL
+);
+
+-- Overseas (US) wine shops' public product lists, synced daily; matched as an overseas benchmark
+CREATE TABLE IF NOT EXISTS overseas_shop_catalog (
+    shop TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    vendor TEXT,
+    vintage INTEGER,
+    price_usd REAL NOT NULL,
+    url TEXT,
+    synced_at TEXT NOT NULL,
+    PRIMARY KEY (shop, item_id)
+);
+
+CREATE TABLE IF NOT EXISTS overseas_shop_prices (
+    wine_id INTEGER NOT NULL,
+    shop TEXT NOT NULL,
+    item_id TEXT NOT NULL,
+    title TEXT,
+    vintage INTEGER,
+    price_usd REAL NOT NULL,
+    url TEXT,
+    matched_at TEXT NOT NULL,
+    PRIMARY KEY (wine_id, shop, item_id),
+    FOREIGN KEY(wine_id) REFERENCES wines(id) ON DELETE CASCADE
 );
 
 -- 도토리와인 마트·편의점 할인 행사 (monthly deals for the domestic purchase tab)
@@ -329,6 +358,9 @@ WINE_MIGRATION_COLUMNS = [
     ("enrich_next_at", "TEXT"),
     ("domestic_ref_min_krw", "INTEGER"),
     ("domestic_ref_max_krw", "INTEGER"),
+    ("shop_price_usd", "REAL"),
+    ("shop_price_confidence", "TEXT"),
+    ("shop_price_note", "TEXT"),
 ]
 
 OFFER_MIGRATION_COLUMNS = [

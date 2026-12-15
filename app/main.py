@@ -65,8 +65,10 @@ from app.services.pipeline import (
     run_collection_pipeline,
     sync_overseas_prices,
     sync_vinobot_if_due,
+    sync_overseas_shops_if_due,
 )
 from app.services.domestic_sales import available_months, list_domestic_sales, sync_domestic_sales
+from app.services.overseas_shops import SHOP_NAMES
 from app.services.overseas_sync import last_sync_info
 from app.services.recommender import evaluate_offer
 from app.services.tax_calculator import calculate_landed_cost
@@ -90,7 +92,7 @@ WINE_SELECT_COLS = """
     w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country, w.vivino_price_basis,
     w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
     w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
-    w.benchmark_sources_json,
+    w.benchmark_sources_json, w.shop_price_usd, w.shop_price_confidence, w.shop_price_note,
     w.domestic_price_krw, w.domestic_street_krw,
     w.domestic_price_min_krw, w.domestic_price_max_krw, w.domestic_price_count, w.dotori_wine_id,
     w.domestic_price_source, w.domestic_price_url, w.domestic_updated_at,
@@ -160,6 +162,16 @@ async def _scheduled_vinobot_job() -> None:
         logger.warning("비노봇 sync failed: %s", exc)
 
 
+async def _scheduled_overseas_shops_job() -> None:
+    """Refresh the US wine shops' price lists once a day (checked every 6 hours)."""
+    try:
+        n = await sync_overseas_shops_if_due()
+        if n:
+            logger.info("Overseas wine shop lists synced: %d wines", n)
+    except Exception as exc:
+        logger.warning("Overseas wine shop sync failed: %s", exc)
+
+
 async def _scheduled_overseas_sync_job() -> None:
     """Pull overseas Vivino prices published by the GitHub Actions job (every few hours)."""
     try:
@@ -217,6 +229,15 @@ async def lifespan(_app: FastAPI):
             max_instances=1,
             coalesce=True,
             next_run_time=datetime.now(timezone.utc) + timedelta(minutes=2),
+        )
+        scheduler.add_job(
+            _scheduled_overseas_shops_job,
+            IntervalTrigger(hours=6, timezone=KST),
+            id="overseas_shops_sync",
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            next_run_time=datetime.now(timezone.utc) + timedelta(minutes=4),
         )
         scheduler.add_job(
             _scheduled_overseas_sync_job,
@@ -401,8 +422,16 @@ def health() -> dict[str, Any]:
         offer_cnt = conn.execute("SELECT COUNT(*) FROM offers").fetchone()[0]
         unread_alerts = conn.execute("SELECT COUNT(*) FROM alerts WHERE is_read = 0").fetchone()[0]
         overseas = last_sync_info(conn)
+        shops = conn.execute(
+            """
+            SELECT (SELECT COUNT(*) FROM overseas_shop_catalog) AS listings,
+                   (SELECT MAX(synced_at) FROM overseas_shop_catalog) AS synced_at,
+                   (SELECT COUNT(*) FROM wines WHERE shop_price_usd IS NOT NULL) AS matched
+            """
+        ).fetchone()
     return {
         "overseas_sync": overseas,
+        "overseas_shops": dict(shops) if shops else None,
         "status": "ok",
         "version": "3.0.0",
         "offers_count": offer_cnt,
@@ -778,6 +807,16 @@ def get_offer_detail(offer_id: int) -> dict[str, Any]:
                 """
                 SELECT source, title, price_krw, vintage, url, store, matched_at
                 FROM domestic_market_prices WHERE wine_id = ? ORDER BY price_krw
+                """,
+                (offer["wine_id"],),
+            ).fetchall()
+        ]
+        offer["overseas_shops"] = [
+            {**dict(r), "shop_name": SHOP_NAMES.get(r["shop"], r["shop"])}
+            for r in conn.execute(
+                """
+                SELECT shop, title, vintage, price_usd, url
+                FROM overseas_shop_prices WHERE wine_id = ? ORDER BY price_usd
                 """,
                 (offer["wine_id"],),
             ).fetchall()

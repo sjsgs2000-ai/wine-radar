@@ -49,6 +49,13 @@ EXCLUSIVE_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("hautes_cotes", ("hautes cotes", "hautes-cotes", "오뜨 꼬뜨", "오트 코트")),
     ("villages", ("villages", "빌라쥬", "빌라지")),
     ("plenitude", (" p2", " p3", "plenitude", "플레니튜드")),
+    # German Prädikat levels are different wines from the same vineyard
+    ("kabinett", ("kabinett", "카비넷")),
+    ("spatlese", ("spatlese", "spaetlese", "슈패트레제", "슈페트레제")),
+    ("auslese", (" auslese", "아우스레제")),
+    ("beerenauslese", ("beerenauslese", "trockenbeerenauslese", "베렌아우스레제")),
+    ("eiswein", ("eiswein", "아이스바인")),
+    ("lbv", ("late bottled", "lbv", "레이트 바틀드")),
 )
 
 
@@ -117,8 +124,10 @@ def _norm_tokens(text: str) -> set[str]:
 
 def is_cuvee_compatible(target_text: str, candidate_text: str) -> bool:
     """Reject cross-cuvée, cross-tier, or cross-color mismatches (e.g., Riserva vs Normal, Rosé vs BdB)."""
-    t_low = re.sub(r"grand\s+cru\s+classe", "", _strip_accents(target_text).lower())
-    c_low = re.sub(r"grand\s+cru\s+classe", "", _strip_accents(candidate_text).lower())
+    # Bordeaux classification labels ("Premier Cru Classé", "3ème Cru Classé") are not tiers
+    classe = r"(1er\s+|premier\s+|deuxieme\s+|2eme\s+|troisieme\s+|3eme\s+|quatrieme\s+|4eme\s+|cinquieme\s+|5eme\s+)?(grand\s+)?cru\s+classe|premier\s+grand\s+cru"
+    t_low = re.sub(classe, "", _strip_accents(target_text).lower())
+    c_low = re.sub(classe, "", _strip_accents(candidate_text).lower())
 
     for _tag, kws in EXCLUSIVE_MARKERS:
         t_has = any(k in t_low for k in kws)

@@ -47,6 +47,12 @@ from app.services.enrichment import (
     with_producer,
 )
 from app.services.fx import get_cached_fx_rates, refresh_fx_rates
+from app.services.overseas_shops import (
+    combine_overseas_usd,
+    overseas_shops_sync_due,
+    refresh_overseas_shop_match,
+    sync_overseas_shop_catalog,
+)
 from app.services.overseas_sync import download_overseas, import_overseas
 from app.services.geography import GeoMatch, geo_from_stored, merge_geo
 from app.services.normalizer import PROMO_BRACKET_RE, normalize_wine
@@ -639,6 +645,7 @@ def apply_enrichment(conn: Any, wine_id: int, edata: Any, usd_rate: float) -> No
         store_market_prices(conn, wine_id, "dailyshot", edata.dailyshot_prices)
     refresh_vinobot_match(conn, wine_id)
     recompute_domestic_reference(conn, wine_id)
+    refresh_overseas_shop_match(conn, wine_id)
 
 
 def refresh_vinobot_match(conn: Any, wine_id: int) -> None:
@@ -675,6 +682,22 @@ async def sync_vinobot_if_due(force: bool = False) -> int:
             for (wid,) in conn.execute("SELECT id FROM wines").fetchall():
                 refresh_vinobot_match(conn, wid)
                 recompute_domestic_reference(conn, wid)
+        rescore_all_offers(record_snapshot=False)
+    return n
+
+
+async def sync_overseas_shops_if_due(force: bool = False) -> int:
+    """Daily: download the US wine shops' product lists, re-match every wine and rescore."""
+    with get_conn() as conn:
+        if not force and not overseas_shops_sync_due(conn):
+            return 0
+    n = await sync_overseas_shop_catalog(get_conn)
+    if not n:
+        return 0
+    async with _pipeline_lock:
+        with get_conn() as conn:
+            for (wid,) in conn.execute("SELECT id FROM wines").fetchall():
+                refresh_overseas_shop_match(conn, wid)
         rescore_all_offers(record_snapshot=False)
     return n
 
@@ -1684,7 +1707,7 @@ def rescore_all_offers(
                 w.vivino_price_usd, w.vivino_price_krw, w.vivino_market_country,
                 w.ws_price_usd, w.ws_price_krw, w.ws_score, w.ws_source,
                 w.fair_price_krw, w.fair_price_source, w.fair_price_confidence,
-                w.domestic_street_krw,
+                w.domestic_street_krw, w.shop_price_usd, w.shop_price_confidence,
                 w.rp_score, w.js_score, w.ws_critic_score, w.we_score
             FROM offers o
             JOIN wines w ON w.id = o.wine_id
@@ -1721,17 +1744,33 @@ def rescore_all_offers(
             elif r["ws_price_usd"] and float(r["ws_price_usd"]) > 0:
                 benchmark_krw = int(round(float(r["ws_price_usd"]) * usd_rate))
                 benchmark_source = r["ws_source"] or "manual_ws"
-            elif r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0:
-                adj_usd = adjust_vivino_price_usd(
-                    float(r["vivino_price_usd"]), r["vivino_market_country"], r["country"]
-                )
-                if adj_usd:
-                    benchmark_krw = int(round(adj_usd * usd_rate))
-                    src = r["fair_price_source"] or "vivino_overseas_median"
-                    benchmark_source = (
-                        "vivino_overseas_median" if src == "vivino_adjusted" else src
+            elif (r["vivino_price_usd"] and float(r["vivino_price_usd"]) > 0) or r["shop_price_usd"]:
+                adj_usd = (
+                    adjust_vivino_price_usd(
+                        float(r["vivino_price_usd"]), r["vivino_market_country"], r["country"]
                     )
-                    benchmark_conf = r["fair_price_confidence"]
+                    if r["vivino_price_usd"]
+                    else None
+                )
+                # Vivino market median and US wine shop shelf prices (overseas_shops)
+                usd, conf, how = combine_overseas_usd(
+                    adj_usd,
+                    r["fair_price_confidence"] if adj_usd else None,
+                    r["shop_price_usd"],
+                    r["shop_price_confidence"],
+                )
+                if usd:
+                    benchmark_krw = int(round(usd * usd_rate))
+                    benchmark_conf = conf
+                    if how == "shops":
+                        benchmark_source = "overseas_shops"
+                    elif how == "vivino+shops":
+                        benchmark_source = "vivino_shops_consensus"
+                    else:
+                        src = r["fair_price_source"] or "vivino_overseas_median"
+                        benchmark_source = (
+                            "vivino_overseas_median" if src == "vivino_adjusted" else src
+                        )
             elif (
                 r["fair_price_krw"]
                 and int(r["fair_price_krw"]) > 0
