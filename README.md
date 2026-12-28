@@ -43,6 +43,7 @@
 2. 로컬 앱은 6시간마다(`OVERSEAS_SYNC_HOURS`) 그 파일을 받아(`OVERSEAS_PRICES_URL`) **해외가가 없는 와인에만** 채워 넣고 점수를 다시 계산합니다. 수동: `python -m app.cli overseas-import`
 3. 로컬에서 조회한 비비노 결과가 한국 마켓이면 평점만 쓰고 가격은 버리므로, 받아 온 해외가를 덮어쓰지 않습니다.
 4. 비비노 가격이 **아예 없는** 고가·컬렉터/올드빈티지(직구 실구매가 50만 원 이상)만 iDealwine의 75cl 빈티지 **경매 시세**(낙찰가+구매수수료·VAT 포함, 소매가 아님)를 보조 fallback으로 씁니다(`fair_price_source=idealwine_eu`, `fair_price_confidence=low`). 10~20만 원대 주 타깃은 경매가 왜곡을 막기 위해 제외하고, 기존 비비노 가격은 절대 덮어쓰지 않습니다. 수동: `python -m app.cli idealwine-sync --limit 40`
+5. 비비노 해외가가 **없는 일반 와인**(직구 실구매가 100만 원 이하, 특히 10~20만 원대 우선)은 유럽 **정가 소매몰**의 75cl 빈티지 정확 일치 소매가를 보조로 씁니다: **Millesima**(프랑스, EUR) · **Tannico**(이탈리아, EUR). 소매가에 포함된 부가세(프랑스 20% / 이탈리아 22%)를 제거한 EUR를 USD로 환산하고, 1병 75cl만(케이스·매그넘·하프 제외), 빈티지·생산자·큐베가 정확히 일치할 때만 저장합니다(`fair_price_source=millesima_eu`/`tannico_eu`/`eu_retail_consensus`, `fair_price_confidence=medium`/`high`). 기존 `US/vivino_api_median` 등 해외가는 절대 덮어쓰지 않습니다. 403/429 시 해당 몰을 즉시 일시정지합니다. 수동: `python -m app.cli eu-retail-sync --limit 30` (또는 `python -m app.services.eu_retail`)
 
 GitHub 저장소의 **Actions** 탭에서 `Overseas Vivino prices`를 한 번 수동 실행(Run workflow)하면 바로 첫 결과가 만들어집니다.
 

@@ -55,6 +55,13 @@ IDEALWINE_MIN_INTERVAL = float(os.getenv("IDEALWINE_MIN_INTERVAL", "2.0"))
 IDEALWINE_PAUSE_MINUTES = int(os.getenv("IDEALWINE_PAUSE_MINUTES", "180"))
 IDEALWINE_MIN_LANDED_KRW = int(os.getenv("IDEALWINE_MIN_LANDED_KRW", "500000"))
 
+# EU retail shelf-price collector (Millesima FR / Tannico IT) for ordinary retail bottles:
+# <= EU_RETAIL_MAX_LANDED_KRW landed (main target 10-20만원), only wines with NO overseas
+# price yet. 403/429 pauses that shop immediately (see app/services/eu_retail.py).
+EU_RETAIL_MIN_INTERVAL = float(os.getenv("EU_RETAIL_MIN_INTERVAL", "3.0"))
+EU_RETAIL_PAUSE_MINUTES = int(os.getenv("EU_RETAIL_PAUSE_MINUTES", "180"))
+EU_RETAIL_MAX_LANDED_KRW = int(os.getenv("EU_RETAIL_MAX_LANDED_KRW", "1000000"))
+
 # Security: token required for state-changing API calls (unset = private network only)
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
 # Comma-separated list of extra origins allowed to call the API from a browser (default: none)

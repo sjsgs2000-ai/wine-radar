@@ -1067,9 +1067,11 @@ async def run_vivino_two_stage_sync(
 ) -> dict[str, Any]:
     """Two-stage Vivino sync:
     Stage 1a: Harvest embedded Vivino URLs from DirectWine (0 Vivino hits) + propagate/link IDs.
+    Step 1c-early: First slice of /search/wines ID discovery BEFORE any /api/prices call, so a
+      403 pause during price batches can never wipe out the run's ID matching.
     Stage 2a: Batch /api/prices for wines that already have cached vintage IDs.
     Stage 1b: Expand unmapped vivino_wine_ids via /w/{wine_id} + batch /api/prices.
-    Stage 1c: Polite single-threaded /search/wines discovery for remaining unmatched wines + batch /api/prices.
+    Step 1c: Remaining polite single-threaded /search/wines discovery + batch /api/prices.
     """
     if _enrich_lock.locked() or _pipeline_lock.locked():
         return {"status": "busy"}
@@ -1155,12 +1157,130 @@ async def run_vivino_two_stage_sync(
                 propagated = _propagate_vivino_wine_ids(conn)
                 linked = _link_missing_vintage_ids(conn)
 
+            # Step 1c helper: /search/wines ID discovery (also saves the search result's
+            # wine_id/vintage_ids even when no price is returned). Defined here so it can run
+            # BEFORE the /api/prices batches as well: a 403 pause during price calls must not
+            # throw away the run's whole ID-matching budget (see "early ID discovery" below).
+            searched_groups: set[str] = set()
+
+            async def _discover_ids_by_search(max_queries: int) -> tuple[int, int, int]:
+                if max_queries <= 0 or vivino_paused():
+                    return 0, 0, 0
+                with get_conn() as conn:
+                    cand_rows = conn.execute(
+                        """
+                        SELECT w.id, w.english_name, w.korean_name, w.canonical_name,
+                               w.vintage, w.is_nv, w.country, w.producer, o.landed_krw
+                        FROM wines w
+                        JOIN offers o ON o.id = (
+                            SELECT o2.id FROM offers o2 WHERE o2.wine_id = w.id AND o2.in_stock = 1
+                            ORDER BY o2.landed_krw DESC LIMIT 1
+                        )
+                        WHERE w.vivino_wine_id IS NULL
+                          AND (w.vivino_price_usd IS NULL OR UPPER(COALESCE(w.vivino_market_country, '')) = 'KR')
+                        ORDER BY o.landed_krw DESC
+                        LIMIT 400
+                        """
+                    ).fetchall()
+                query_groups: dict[str, list[Any]] = {}
+                for r in cand_rows:
+                    raw_en = with_producer(r["english_name"] or r["canonical_name"] or "", r["producer"])
+                    cq_key = _vivino_group_key(raw_en)
+                    if not cq_key or cq_key in searched_groups:
+                        continue
+                    query_groups.setdefault(cq_key, []).append((r, raw_en))
+
+                s_run = s_matched = s_priced = 0
+                for cq, siblings in list(query_groups.items())[:max_queries]:
+                    if vivino_paused():
+                        break
+                    searched_groups.add(cq)
+                    lead_row, lead_en = siblings[0]
+                    s_run += 1
+                    vdata, vquote = await fetch_vivino_enrichment(
+                        client,
+                        lead_en,
+                        None if lead_row["is_nv"] else lead_row["vintage"],
+                        lead_row["country"],
+                        fx_rates,
+                        producer=lead_row["producer"],
+                    )
+                    if not vdata.vivino_wine_id:
+                        continue
+                    s_matched += 1
+                    v_map = dict(vdata.vivino_vintages or {})
+                    if vdata.vivino_vintage_id:
+                        v_map.setdefault(int(lead_row["vintage"] or 0), int(vdata.vivino_vintage_id))
+                    with get_conn() as conn:
+                        _upsert_vivino_vintages(conn, int(vdata.vivino_wine_id), v_map, _now_iso())
+                        for s_row, s_en in siblings:
+                            if not is_cuvee_compatible(lead_en, s_en):
+                                continue
+                            yr_k = 0 if (s_row["is_nv"] or not s_row["vintage"]) else int(s_row["vintage"])
+                            vid_for_sib = v_map.get(yr_k)
+                            conn.execute(
+                                """
+                                UPDATE wines SET
+                                    vivino_wine_id = COALESCE(vivino_wine_id, ?),
+                                    vivino_vintage_id = COALESCE(vivino_vintage_id, ?),
+                                    vivino_url = COALESCE(vivino_url, ?),
+                                    vivino_rating = COALESCE(vivino_rating, ?),
+                                    vivino_ratings_count = COALESCE(vivino_ratings_count, ?),
+                                    producer = COALESCE(producer, ?),
+                                    updated_at = ?
+                                WHERE id = ?
+                                """,
+                                (
+                                    vdata.vivino_wine_id,
+                                    vid_for_sib,
+                                    vdata.vivino_url,
+                                    vdata.vivino_rating,
+                                    vdata.vivino_ratings_count,
+                                    vdata.producer,
+                                    _now_iso(),
+                                    s_row["id"],
+                                ),
+                            )
+                        # Also apply returned lead search price if overseas (Stage 2c will upgrade to official median)
+                        if vdata.vivino_price_usd and (vdata.vivino_market_country or "").upper() not in ("", "KR"):
+                            pure_usd = adjust_vivino_price_usd(
+                                vdata.vivino_price_usd, vdata.vivino_market_country, lead_row["country"]
+                            )
+                            if pure_usd:
+                                krw = int(round(pure_usd * usd_rate))
+                                vdata.fair_price_krw = krw
+                                vdata.fair_price_source = vquote.source_code if vquote else "vivino_overseas_median"
+                                vdata.fair_price_confidence = vquote.confidence if vquote else None
+                                vdata.quotes = [vquote] if vquote else []
+                                apply_enrichment(conn, int(lead_row["id"]), vdata, usd_rate)
+                                s_priced += 1
+                return s_run, s_matched, s_priced
+
+            # Step 1c-early: guarantee a slice of ID-only discovery BEFORE /api/prices.
+            # Vivino's WAF often lets ~20 requests through and then refuses with 403, which
+            # pauses the source for the rest of the run. Running price batches first meant
+            # the pause almost always hit before /search/wines ever ran (searches_run: 0 in
+            # the 06:25Z and 09:23Z runs), so the 9,000+ ID-less wines never got an ID.
+            # Giving ID discovery its first third (at least 1 query) keeps ID matching
+            # progressing even when the price phase is refused later.
+            total_priced = 0
+            total_upgraded = 0
+            searches_run = 0
+            search_matched = 0
+            early_search_budget = 0
+            if search_limit > 0 and not vivino_paused():
+                early_search_budget = min(int(search_limit), max(1, int(search_limit) // 3))
+                sr, sm, sp = await _discover_ids_by_search(early_search_budget)
+                searches_run += sr
+                search_matched += sm
+                total_priced += sp
+
             # Stage 2a: Price wines that already have cached vintage_ids
             batches_left = max(0, int(price_batches))
             b1 = await _run_vivino_price_batches(client, fx_rates, batches_left)
             batches_left -= b1["batches"]
-            total_priced = b1["priced"]
-            total_upgraded = b1["upgraded"]
+            total_priced += b1["priced"]
+            total_upgraded += b1["upgraded"]
 
             # Step 1b: Expand unmapped vivino_wine_id -> vintage_ids via /w/{wine_id}
             wine_pages_fetched = 0
@@ -1231,96 +1351,13 @@ async def run_vivino_two_stage_sync(
                 total_priced += b2["priced"]
                 total_upgraded += b2["upgraded"]
 
-            # Step 1c: Search discovery for remaining unmatched wines (deduplicated by clean query)
-            searches_run = 0
-            search_matched = 0
-            if search_limit > 0 and not vivino_paused():
-                with get_conn() as conn:
-                    cand_rows = conn.execute(
-                        """
-                        SELECT w.id, w.english_name, w.korean_name, w.canonical_name,
-                               w.vintage, w.is_nv, w.country, w.producer, o.landed_krw
-                        FROM wines w
-                        JOIN offers o ON o.id = (
-                            SELECT o2.id FROM offers o2 WHERE o2.wine_id = w.id AND o2.in_stock = 1
-                            ORDER BY o2.landed_krw DESC LIMIT 1
-                        )
-                        WHERE w.vivino_wine_id IS NULL
-                          AND (w.vivino_price_usd IS NULL OR UPPER(COALESCE(w.vivino_market_country, '')) = 'KR')
-                        ORDER BY o.landed_krw DESC
-                        LIMIT 400
-                        """
-                    ).fetchall()
-                query_groups: dict[str, list[Any]] = {}
-                for r in cand_rows:
-                    raw_en = with_producer(r["english_name"] or r["canonical_name"] or "", r["producer"])
-                    cq_key = _vivino_group_key(raw_en)
-                    if not cq_key:
-                        continue
-                    query_groups.setdefault(cq_key, []).append((r, raw_en))
-
-                for cq, siblings in list(query_groups.items())[:search_limit]:
-                    if vivino_paused():
-                        break
-                    lead_row, lead_en = siblings[0]
-                    searches_run += 1
-                    vdata, vquote = await fetch_vivino_enrichment(
-                        client,
-                        lead_en,
-                        None if lead_row["is_nv"] else lead_row["vintage"],
-                        lead_row["country"],
-                        fx_rates,
-                        producer=lead_row["producer"],
-                    )
-                    if not vdata.vivino_wine_id:
-                        continue
-                    search_matched += 1
-                    v_map = dict(vdata.vivino_vintages or {})
-                    if vdata.vivino_vintage_id:
-                        v_map.setdefault(int(lead_row["vintage"] or 0), int(vdata.vivino_vintage_id))
-                    with get_conn() as conn:
-                        _upsert_vivino_vintages(conn, int(vdata.vivino_wine_id), v_map, _now_iso())
-                        for s_row, s_en in siblings:
-                            if not is_cuvee_compatible(lead_en, s_en):
-                                continue
-                            yr_k = 0 if (s_row["is_nv"] or not s_row["vintage"]) else int(s_row["vintage"])
-                            vid_for_sib = v_map.get(yr_k)
-                            conn.execute(
-                                """
-                                UPDATE wines SET
-                                    vivino_wine_id = COALESCE(vivino_wine_id, ?),
-                                    vivino_vintage_id = COALESCE(vivino_vintage_id, ?),
-                                    vivino_url = COALESCE(vivino_url, ?),
-                                    vivino_rating = COALESCE(vivino_rating, ?),
-                                    vivino_ratings_count = COALESCE(vivino_ratings_count, ?),
-                                    producer = COALESCE(producer, ?),
-                                    updated_at = ?
-                                WHERE id = ?
-                                """,
-                                (
-                                    vdata.vivino_wine_id,
-                                    vid_for_sib,
-                                    vdata.vivino_url,
-                                    vdata.vivino_rating,
-                                    vdata.vivino_ratings_count,
-                                    vdata.producer,
-                                    _now_iso(),
-                                    s_row["id"],
-                                ),
-                            )
-                        # Also apply returned lead search price if overseas (Stage 2c will upgrade to official median)
-                        if vdata.vivino_price_usd and (vdata.vivino_market_country or "").upper() not in ("", "KR"):
-                            pure_usd = adjust_vivino_price_usd(
-                                vdata.vivino_price_usd, vdata.vivino_market_country, lead_row["country"]
-                            )
-                            if pure_usd:
-                                krw = int(round(pure_usd * usd_rate))
-                                vdata.fair_price_krw = krw
-                                vdata.fair_price_source = vquote.source_code if vquote else "vivino_overseas_median"
-                                vdata.fair_price_confidence = vquote.confidence if vquote else None
-                                vdata.quotes = [vquote] if vquote else []
-                                apply_enrichment(conn, int(lead_row["id"]), vdata, usd_rate)
-                                total_priced += 1
+            # Step 1c: Remaining /search/wines discovery for still unmatched wines
+            remaining_searches = max(0, int(search_limit) - early_search_budget)
+            if remaining_searches > 0 and not vivino_paused():
+                sr, sm, sp = await _discover_ids_by_search(remaining_searches)
+                searches_run += sr
+                search_matched += sm
+                total_priced += sp
 
             # Stage 2c: Batch price/upgrade any vintages discovered in Step 1c
             if batches_left > 0 and search_matched > 0 and not vivino_paused():

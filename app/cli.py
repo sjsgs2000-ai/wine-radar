@@ -13,6 +13,7 @@ from app.config import HOST, PORT
 from app.database import get_conn, init_db
 from app.services.domestic_sales import sync_domestic_sales
 from app.services.enrichment import VIVINO_STATS, vivino_paused
+from app.services.eu_retail import run_eu_retail_sync
 from app.services.idealwine import run_idealwine_sync
 from app.services.overseas_sync import download_overseas, export_overseas, import_overseas
 from app.services.pipeline import (
@@ -50,6 +51,20 @@ def main() -> None:
         help="iDealwine EU auction fallback (75cl) for high-value/collector wines without a Vivino price",
     )
     p_iw.add_argument("--limit", type=int, default=40, help="Max high-value candidate wines to look up")
+
+    p_eu = sub.add_parser(
+        "eu-retail-sync",
+        help="Millesima/Tannico EU retail shelf prices for <=100만원 wines without an overseas price",
+    )
+    p_eu.add_argument("--limit", type=int, default=30, help="Max candidate wines to look up")
+    p_eu.add_argument(
+        "--shops", nargs="*", default=None, choices=["millesima", "tannico"],
+        help="Shops to query (default: both)",
+    )
+    p_eu.add_argument(
+        "--max-landed-krw", type=int, default=None,
+        help="Max in-stock landed price (default: EU_RETAIL_MAX_LANDED_KRW)",
+    )
 
     p_oexp = sub.add_parser("overseas-export", help="Write overseas Vivino prices to a JSON file (overseas server)")
     p_oexp.add_argument("--out", required=True)
@@ -108,6 +123,11 @@ def main() -> None:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "idealwine-sync":
         res = asyncio.run(run_idealwine_sync(limit=args.limit))
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.command == "eu-retail-sync":
+        res = asyncio.run(
+            run_eu_retail_sync(limit=args.limit, shops=args.shops, max_landed_krw=args.max_landed_krw)
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "overseas-export":
         prev = None
