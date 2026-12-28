@@ -22,6 +22,9 @@ on:
       price_batches:
         description: "Max batched /api/prices calls (35 vintages per request)"
         default: "12"
+      eu_retail_limit:
+        description: "Max <=100만원 wines to look up on Millesima/Tannico (EU retail shelf price)"
+        default: "30"
 
 permissions:
   contents: write
@@ -40,6 +43,11 @@ jobs:
       ENRICH_CONCURRENCY: "1"
       VIVINO_MIN_INTERVAL: "4.5"
       VIVINO_PAUSE_MINUTES: "60"
+      # EU retail shelf-price fallback (Millesima FR / Tannico IT) for <=100만원 wines without
+      # a Vivino price; 403/429 pauses that shop for 180 minutes.
+      EU_RETAIL_MIN_INTERVAL: "3.0"
+      EU_RETAIL_PAUSE_MINUTES: "180"
+      EU_RETAIL_MAX_LANDED_KRW: "1000000"
       AUTO_SCHEDULE_ENABLED: "false"
     steps:
       - uses: actions/checkout@v4
@@ -58,12 +66,15 @@ jobs:
             || echo '{}' > prev.json
 
       - name: Collect store listings (no lookups yet)
+        id: collect
         run: python -m app.cli collect --max-items 0 --enrich-limit 0
 
       - name: Import cached Vivino IDs, vintage maps, and prior prices
+        id: overseas_import
         run: python -m app.cli overseas-import --file prev.json --mark-enriched
 
       - name: Two-stage Vivino ID discovery and batched /api/prices sync
+        id: vivino_sync
         run: |
           python -m app.cli vivino-sync \
             --harvest-store-limit "${{ github.event.inputs.directwine_harvest || '80' }}" \
@@ -71,10 +82,22 @@ jobs:
             --searches "${{ github.event.inputs.searches || '15' }}" \
             --price-batches "${{ github.event.inputs.price_batches || '12' }}"
 
+      # Runs even when Vivino paused this run, but never when collect or the prior-results
+      # import failed. Ordinary EU retail shelf prices (VAT removed) for <=100만원 wines that
+      # still have no overseas price; existing US/vivino_api_median is never overwritten.
+      - name: Millesima / Tannico EU retail shelf prices (<=100만원, unpriced only)
+        id: eu_retail_sync
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' && steps.overseas_import.outcome == 'success' }}
+        run: |
+          python -m app.cli eu-retail-sync --limit "${{ github.event.inputs.eu_retail_limit || '30' }}"
+
       - name: Export
+        id: export
+        if: ${{ !cancelled() && steps.collect.outcome == 'success' && steps.overseas_import.outcome == 'success' }}
         run: python -m app.cli overseas-export --out overseas_prices.json --merge prev.json
 
       - name: Publish to overseas-data branch
+        if: ${{ !cancelled() && steps.export.outcome == 'success' }}
         run: |
           mkdir publish && cp overseas_prices.json publish/
           cd publish
