@@ -1156,8 +1156,9 @@ function initEvents() {
   });
 
   $("#btn-collect-now").addEventListener("click", async () => {
-    const res = await api("/api/collect", { method: "POST", body: JSON.stringify({}) });
-    showToast(res.message || "백그라운드 수집을 시작했습니다.");
+    // max_items_per_store: 0 = 스토어당 제한 없이 전체 수집
+    const res = await api("/api/collect", { method: "POST", body: JSON.stringify({ max_items_per_store: 0 }) });
+    showToast(res.message || "백그라운드 전체 수집을 시작했습니다.");
   });
 
   $("#btn-overseas-sync").addEventListener("click", syncOverseasNow);

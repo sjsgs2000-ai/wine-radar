@@ -21,7 +21,8 @@ IDX_RE = re.compile(r"idx=(\d+)")
 class ImwebCollector(BaseCollector):
     """Collects wine listings from Imweb-based stores (e.g. vinolution.co.kr)."""
 
-    async def fetch_offers(self, max_items: int = 60) -> list[RawOffer]:
+    async def fetch_offers(self, max_items: int = 1000) -> list[RawOffer]:
+        unlimited = max_items <= 0
         offers: list[RawOffer] = []
         seen_ids: set[str] = set()
         categories = self.config.categories or (("All", "/"),)
@@ -37,7 +38,7 @@ class ImwebCollector(BaseCollector):
             },
         ) as client:
             for raw_type, path in categories:
-                if len(offers) >= max_items:
+                if not unlimited and len(offers) >= max_items:
                     break
                 url = f"{self.config.base_url}{path}"
                 try:
@@ -56,12 +57,12 @@ class ImwebCollector(BaseCollector):
                         if item.external_id not in seen_ids:
                             seen_ids.add(item.external_id)
                             offers.append(item)
-                            if len(offers) >= max_items:
+                            if not unlimited and len(offers) >= max_items:
                                 break
                 except Exception as exc:
                     logger.warning("[%s] fetch error on %s: %s", self.config.code, url, exc)
 
-        return offers[:max_items]
+        return offers if unlimited else offers[:max_items]
 
     def _parse_page(self, html_text: str, raw_type: str) -> list[RawOffer]:
         soup = BeautifulSoup(html_text, "html.parser")
