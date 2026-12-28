@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WineRadar v3 — 와인 직구 · 국내가 비교 · 빈티지 차트 · 실시간 공구 알림</title>
-  <link rel="stylesheet" href="/assets/styles.css?v=10" />
+  <link rel="stylesheet" href="/assets/styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -87,7 +87,11 @@
       </section>
 
       <!-- Enrichment progress (overseas prices still being looked up) -->
-      <div class="backlog-note hidden" id="backlog-note"></div>
+      <div class="backlog-note hidden" id="backlog-note">
+        <span class="backlog-note-text" id="backlog-note-text"></span>
+        <button class="btn btn-outline btn-sync-overseas" id="btn-overseas-sync"
+          title="해외 서버(GitHub Actions)가 수집한 최신 해외가(비비노·Millesima·Tannico 등)를 지금 받아와 반영합니다">🌐 해외가 지금 동기화</button>
+      </div>
 
       <!-- Filter Console -->
       <div class="filter-panel">
@@ -486,6 +490,6 @@
   <div class="toast hidden" id="toast"></div>
 
   <script src="/assets/charts.js?v=10"></script>
-  <script src="/assets/app.js?v=10"></script>
+  <script src="/assets/app.js?v=11"></script>
 </body>
 </html>
