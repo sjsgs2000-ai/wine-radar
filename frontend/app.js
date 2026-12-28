@@ -409,17 +409,40 @@ async function loadBacklogNote() {
     const parts = [];
     if (os && os.at) {
       const when = new Date(os.generated_at || os.at).toLocaleString("ko-KR", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-      parts.push(`🌐 해외 서버에서 수집한 비비노 해외가 <b>${Number(os.matched || 0).toLocaleString()}병</b> 반영 (${when} 기준)`);
+      parts.push(`🌐 해외 서버에서 수집한 해외가 <b>${Number(os.matched || 0).toLocaleString()}병</b> 반영 (${when} 기준)`);
     } else {
-      parts.push(`🌐 한국 IP에서는 비비노가 국내 판매가(세금 포함)만 보여줘서, 해외가는 <b>해외 서버(GitHub Actions)</b>가 매일 수집한 값을 받아 씁니다. 아직 받은 해외가가 없습니다.`);
+      parts.push(`🌐 한국 IP에서는 비비노가 국내 판매가(세금 포함)만 보여줘서, 해외가는 <b>해외 서버(GitHub Actions)</b>가 주기적으로 수집한 값을 받아 씁니다. 아직 받은 해외가가 없습니다.`);
     }
     if (b.no_price + b.never > 0) {
       parts.push(`해외가 없는 와인 <b>${(b.no_price + b.never).toLocaleString()}병</b>은 <b>잠정</b> 점수로 표시합니다.`);
     }
-    el.innerHTML = parts.join(" · ");
+    $("#backlog-note-text").innerHTML = parts.join(" · ");
     el.classList.remove("hidden");
   } catch (err) {
     /* ignore */
+  }
+}
+
+async function syncOverseasNow() {
+  const btn = $("#btn-overseas-sync");
+  const label = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = "동기화 중…";
+  try {
+    const res = await api("/api/overseas/sync", { method: "POST" });
+    if (res.status === "unavailable") {
+      showToast("해외 서버의 해외가 파일을 받지 못했습니다. 잠시 후 다시 시도해 주세요.");
+    } else {
+      const matched = Number(res.matched || 0).toLocaleString();
+      const priced = Number(res.priced || 0).toLocaleString();
+      showToast(`해외가 동기화 완료 — 매칭 ${matched}병 · 해외가 반영 ${priced}병`);
+      await Promise.all([loadBacklogNote(), loadSummary(), loadRecommendations()]);
+    }
+  } catch (err) {
+    showToast(`해외가 동기화 실패: ${err.message}`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = label;
   }
 }
 
@@ -1136,6 +1159,8 @@ function initEvents() {
     const res = await api("/api/collect", { method: "POST", body: JSON.stringify({}) });
     showToast(res.message || "백그라운드 수집을 시작했습니다.");
   });
+
+  $("#btn-overseas-sync").addEventListener("click", syncOverseasNow);
 
   const runInstantWatch = async () => {
     const res = await api("/api/watch/instant", { method: "POST" });
