@@ -885,23 +885,40 @@ async def _run_vivino_price_batches(
         return {"batches": 0, "priced": 0, "upgraded": 0, "market": None}
 
     with get_conn() as conn:
+        now_utc = datetime.now(timezone.utc)
+        recent_cutoff = (now_utc - timedelta(days=30)).isoformat()
+        # A neighbour-vintage estimate is retried at most once a day: enough to pick up an
+        # exact vintage that appears later without re-fetching the same estimates every run.
+        estimate_retry_before = (now_utc - timedelta(hours=24)).isoformat()
         targets = conn.execute(
             """
             SELECT w.id, w.vintage, w.is_nv, w.vivino_wine_id, w.vivino_vintage_id,
                    w.vivino_price_usd, w.vivino_market_country, w.fair_price_source,
-                   w.country
+                   w.country,
+                   MAX(CASE WHEN o.in_stock = 1 THEN 1 ELSE 0 END) AS has_in_stock
             FROM wines w
+            JOIN offers o ON o.wine_id = w.id
             WHERE w.vivino_wine_id IS NOT NULL
-              AND EXISTS (SELECT 1 FROM offers o WHERE o.wine_id = w.id AND o.in_stock = 1)
+              AND (o.in_stock = 1 OR o.last_seen_at >= ?)
               AND (
                   w.vivino_price_usd IS NULL
-                  OR UPPER(COALESCE(w.vivino_market_country, '')) = 'KR'
+                  OR UPPER(COALESCE(w.vivino_market_country, '')) IN ('', 'KR')
                   OR COALESCE(w.fair_price_source, '') != 'vivino_api_median'
               )
+              AND (
+                  COALESCE(w.fair_price_source, '') != 'vivino_api_neighbor_estimate'
+                  OR w.enriched_at IS NULL
+                  OR w.enriched_at <= ?
+              )
+            GROUP BY w.id
             ORDER BY
-              (w.vivino_price_usd IS NOT NULL AND UPPER(COALESCE(w.vivino_market_country, '')) != 'KR'),
-              (SELECT MAX(o2.landed_krw) FROM offers o2 WHERE o2.wine_id = w.id AND o2.in_stock = 1) DESC
-            """
+              -- Wines that still have no overseas price go first; in-stock before sold out.
+              (w.vivino_price_usd IS NOT NULL AND UPPER(COALESCE(w.vivino_market_country, '')) NOT IN ('', 'KR')) ASC,
+              has_in_stock DESC,
+              (SELECT MAX(o2.landed_krw) FROM offers o2 WHERE o2.wine_id = w.id AND o2.in_stock = 1) DESC,
+              w.id
+            """,
+            (recent_cutoff, estimate_retry_before),
         ).fetchall()
         vrows = conn.execute(
             "SELECT vivino_wine_id, vintage_year, vivino_vintage_id FROM vivino_wine_vintages"
@@ -982,13 +999,24 @@ async def _run_vivino_price_batches(
     with get_conn() as conn:
         for wine_id, (row, vids, target_yr) in wine_ctx.items():
             entries: list[tuple[int | None, float | None, float | None]] = []
+            seen_years: set[int | None] = set()
             for vid in vids:
                 info = fetched_by_vid.get(vid)
                 if not info:
                     continue
-                if info.get("year") is not None:
+                # Only cache a vintage_id -> year pair when Vivino returned that same
+                # vintage object. A substituted neighbour row (different reported id)
+                # must not poison the vintage cache.
+                reported_id = info.get("reported_vintage_id")
+                if info.get("year") is not None and (
+                    reported_id is None or int(reported_id) == int(vid)
+                ):
                     _upsert_vivino_vintages(conn, int(row["vivino_wine_id"]), {int(info["year"]): vid}, now_iso)
-                entries.append((info.get("year"), info.get("median_usd"), info.get("price_usd")))
+                entry_year = info.get("year")
+                if entry_year in seen_years:
+                    continue
+                seen_years.add(entry_year)
+                entries.append((entry_year, info.get("median_usd"), info.get("price_usd")))
             if not entries:
                 continue
             usd, basis, conf, src = select_api_median_price(entries, target_yr)
@@ -999,6 +1027,11 @@ async def _run_vivino_price_batches(
             was_overseas_priced = bool(row["vivino_price_usd"]) and (
                 (row["vivino_market_country"] or "").upper() not in ("", "KR")
             )
+            # A neighbour-vintage estimate must never replace a real overseas price
+            # (an exact Vivino price, merchant price or the iDealwine AUCTION fallback).
+            # Only an exact-vintage Vivino price may upgrade an existing benchmark.
+            if was_overseas_priced and src not in ("vivino_api_median", "vivino_api_price"):
+                continue
             conn.execute(
                 """
                 UPDATE wines SET
@@ -1134,14 +1167,16 @@ async def run_vivino_two_stage_sync(
             attempted_wids: set[int] = set()
             if wine_page_limit > 0 and not vivino_paused():
                 with get_conn() as conn:
+                    recent_cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
                     wid_rows = conn.execute(
                         """
                         SELECT w.vivino_wine_id,
                                COUNT(*) AS need_cnt,
                                MAX(o.landed_krw) AS max_krw
                         FROM wines w
-                        JOIN offers o ON o.wine_id = w.id AND o.in_stock = 1
+                        JOIN offers o ON o.wine_id = w.id
                         WHERE w.vivino_wine_id IS NOT NULL
+                          AND (o.in_stock = 1 OR o.last_seen_at >= ?)
                           AND w.vivino_vintage_id IS NULL
                           AND (
                               w.vivino_price_usd IS NULL
@@ -1150,10 +1185,10 @@ async def run_vivino_two_stage_sync(
                           )
                           AND (SELECT COUNT(*) FROM vivino_wine_vintages vv WHERE vv.vivino_wine_id = w.vivino_wine_id) < 2
                         GROUP BY w.vivino_wine_id
-                        ORDER BY need_cnt DESC, max_krw DESC
+                        ORDER BY MAX(CASE WHEN o.in_stock = 1 THEN 1 ELSE 0 END) DESC, need_cnt DESC, max_krw DESC
                         LIMIT ?
                         """,
-                        (wine_page_limit,),
+                        (recent_cutoff, wine_page_limit),
                     ).fetchall()
                 for wr in wid_rows:
                     if vivino_paused():
@@ -1770,6 +1805,10 @@ def rescore_all_offers(
                         "vivino_overseas_median" if src == "vivino_adjusted" else src
                     )
                     benchmark_conf = r["fair_price_confidence"]
+                    if benchmark_source == "idealwine_eu":
+                        # Auction estimate (hammer + premium + VAT), not a retail benchmark:
+                        # always low confidence so the price score is pulled toward neutral.
+                        benchmark_conf = "low"
             elif (
                 r["fair_price_krw"]
                 and int(r["fair_price_krw"]) > 0
@@ -1781,6 +1820,8 @@ def rescore_all_offers(
                     "vivino_overseas_median" if src == "vivino_adjusted" else src
                 )
                 benchmark_conf = r["fair_price_confidence"]
+                if benchmark_source == "idealwine_eu":
+                    benchmark_conf = "low"
 
             vol = int(r["volume_ml"] or 750)
             if benchmark_krw and vol != 750:

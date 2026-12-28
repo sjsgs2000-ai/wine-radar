@@ -13,6 +13,7 @@ from app.config import HOST, PORT
 from app.database import get_conn, init_db
 from app.services.domestic_sales import sync_domestic_sales
 from app.services.enrichment import VIVINO_STATS, vivino_paused
+from app.services.idealwine import run_idealwine_sync
 from app.services.overseas_sync import download_overseas, export_overseas, import_overseas
 from app.services.pipeline import (
     backfill_wine_metadata_and_vintages,
@@ -43,6 +44,12 @@ def main() -> None:
     p_vsync.add_argument("--wine-pages", type=int, default=20, help="Max /w/{wine_id} pages to expand into vintage IDs")
     p_vsync.add_argument("--searches", type=int, default=15, help="Max unique /search/wines queries for unmatched wines")
     p_vsync.add_argument("--price-batches", type=int, default=12, help="Max batched /api/prices requests")
+
+    p_iw = sub.add_parser(
+        "idealwine-sync",
+        help="iDealwine EU auction fallback (75cl) for high-value/collector wines without a Vivino price",
+    )
+    p_iw.add_argument("--limit", type=int, default=40, help="Max high-value candidate wines to look up")
 
     p_oexp = sub.add_parser("overseas-export", help="Write overseas Vivino prices to a JSON file (overseas server)")
     p_oexp.add_argument("--out", required=True)
@@ -98,6 +105,9 @@ def main() -> None:
                 price_batches=args.price_batches,
             )
         )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+    elif args.command == "idealwine-sync":
+        res = asyncio.run(run_idealwine_sync(limit=args.limit))
         print(json.dumps(res, ensure_ascii=False, indent=2))
     elif args.command == "overseas-export":
         prev = None
