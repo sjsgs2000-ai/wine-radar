@@ -25,7 +25,14 @@ from urllib.parse import quote_plus
 
 import httpx
 
-from app.config import ENRICH_SKIP_DOMESTIC, USER_AGENT, VIVINO_MIN_INTERVAL, VIVINO_PAUSE_MINUTES
+from app.config import (
+    ENRICH_SKIP_DOMESTIC,
+    USER_AGENT,
+    VIVINO_MIN_INTERVAL,
+    VIVINO_PAUSE_MINUTES,
+    VIVINO_REFUSAL_COOLDOWN_SECONDS,
+    VIVINO_REFUSAL_LIMIT,
+)
 from app.services.geography import GeoMatch, canonicalize_external, merge_geo
 from app.services.domestic_market import fetch_dailyshot_prices
 from app.services.domestic_prices import (
@@ -42,6 +49,10 @@ VIVINO_STATS: collections.Counter[str] = collections.Counter()
 _vivino_locks: dict[int, asyncio.Lock] = {}
 _vivino_last = 0.0
 _vivino_paused_until = 0.0
+# Consecutive 403/429 refusals since the last successful (200) response, and the end of a
+# short backoff before retrying after the first refusal.
+_vivino_refusal_streak = 0
+_vivino_cooldown_until = 0.0
 
 
 def vivino_paused() -> bool:
@@ -54,11 +65,32 @@ def _pause_vivino() -> None:
     logger.warning("Vivino refused a lookup; pausing Vivino lookups for %d minutes", VIVINO_PAUSE_MINUTES)
 
 
+def _note_vivino_refusal(status_code: int) -> None:
+    """Count a 403/429; back off briefly on one refusal and pause only after the limit."""
+    global _vivino_refusal_streak, _vivino_cooldown_until
+    VIVINO_STATS[f"http_{status_code}"] += 1
+    _vivino_refusal_streak += 1
+    if _vivino_refusal_streak >= max(1, VIVINO_REFUSAL_LIMIT):
+        _pause_vivino()
+        return
+    backoff = VIVINO_REFUSAL_COOLDOWN_SECONDS * (2 ** (_vivino_refusal_streak - 1))
+    _vivino_cooldown_until = time.monotonic() + backoff
+    logger.warning(
+        "Vivino returned %s; backing off %.0fs before retrying (%d/%d consecutive refusals)",
+        status_code,
+        backoff,
+        _vivino_refusal_streak,
+        VIVINO_REFUSAL_LIMIT,
+    )
+
+
 def reset_vivino_state() -> None:
     """Reset Vivino rate-limit state and stats (used in tests and batch CLI entrypoints)."""
-    global _vivino_last, _vivino_paused_until
+    global _vivino_last, _vivino_paused_until, _vivino_refusal_streak, _vivino_cooldown_until
     _vivino_last = 0.0
     _vivino_paused_until = 0.0
+    _vivino_refusal_streak = 0
+    _vivino_cooldown_until = 0.0
     VIVINO_STATS.clear()
 
 
@@ -72,6 +104,9 @@ async def _vivino_slot():
             VIVINO_STATS["skipped_paused"] += 1
             yield False
             return
+        cooldown = _vivino_cooldown_until - time.monotonic()
+        if cooldown > 0:
+            await asyncio.sleep(cooldown)
         min_gap = VIVINO_MIN_INTERVAL + random.uniform(0.0, 0.7 if VIVINO_MIN_INTERVAL > 0 else 0.0)
         wait = _vivino_last + min_gap - time.monotonic()
         if wait > 0:
@@ -80,6 +115,43 @@ async def _vivino_slot():
             yield True
         finally:
             _vivino_last = time.monotonic()
+
+
+async def _vivino_get(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: Any = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 16.0,
+) -> httpx.Response | None:
+    """GET a Vivino URL with polite pacing and bounded backoff on 403/429.
+
+    Vivino's WAF answers a single request with 403/429 now and then without the whole IP
+    being blocked. The old code paused all Vivino lookups for 60 minutes on the first
+    refusal, which in a one-shot sync job simply threw away the rest of the run. Now we
+    retry after a short backoff, and pause the source only after VIVINO_REFUSAL_LIMIT
+    consecutive refusals.
+    """
+    global _vivino_refusal_streak
+    attempts = max(1, VIVINO_REFUSAL_LIMIT)
+    for _ in range(attempts):
+        if vivino_paused():
+            VIVINO_STATS["skipped_paused"] += 1
+            return None
+        async with _vivino_slot() as allowed:
+            if not allowed:
+                return None
+            resp = await client.get(url, params=params, headers=headers, timeout=timeout)
+        if resp.status_code in (403, 429):
+            _note_vivino_refusal(resp.status_code)
+            if vivino_paused():
+                return None
+            continue
+        if resp.status_code == 200:
+            _vivino_refusal_streak = 0
+        return resp
+    return None
 
 
 MULTI_BOTTLE_CASE_RE = re.compile(
@@ -598,17 +670,15 @@ async def fetch_vivino_wine_vintages(client: httpx.AsyncClient, wine_id: int) ->
         return None
     url = f"https://www.vivino.com/w/{int(wine_id)}"
     try:
-        async with _vivino_slot() as allowed:
-            if not allowed:
-                return None
-            resp = await client.get(
-                url,
-                timeout=16.0,
-                headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
-            )
+        resp = await _vivino_get(
+            client,
+            url,
+            timeout=16.0,
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        if resp is None:
+            return None
         if resp.status_code in (403, 429):
-            VIVINO_STATS[f"http_{resp.status_code}"] += 1
-            _pause_vivino()
             return None
         if resp.status_code != 200:
             VIVINO_STATS[f"http_{resp.status_code}"] += 1
@@ -656,11 +726,18 @@ def parse_vivino_prices_response(
     for vid_key, entry in vmap.items():
         if not isinstance(entry, dict):
             continue
-        v_obj = entry.get("vintage") or {}
-        vid_raw = v_obj.get("id") or vid_key
-        if not str(vid_raw).isdigit():
+        if not str(vid_key).isdigit():
             continue
-        vid = int(vid_raw)
+        # The response map is keyed by the vintage_id we requested. Vivino may put the
+        # object of a DIFFERENT available vintage under that key when the requested
+        # vintage has no market price (e.g. requesting 14180542 (2015) returned vintage
+        # {id: 6041010, year: 2014}). Keep the requested vintage_id as the key and carry
+        # the year Vivino actually reported, so a substituted vintage is never mistaken
+        # for the requested one.
+        vid = int(vid_key)
+        v_obj = entry.get("vintage") or {}
+        reported_raw = v_obj.get("id")
+        reported_id = int(reported_raw) if reported_raw and str(reported_raw).isdigit() else None
         yr_raw = v_obj.get("year")
         yr = int(yr_raw) if yr_raw and str(yr_raw).isdigit() else None
 
@@ -692,6 +769,8 @@ def parse_vivino_prices_response(
             "median_usd": round(median_usd, 2) if median_usd else None,
             "price_usd": round(price_usd, 2) if price_usd else None,
         }
+        if reported_id is not None and reported_id != vid:
+            out[vid]["reported_vintage_id"] = reported_id
     return out, mc
 
 
@@ -710,23 +789,21 @@ async def fetch_vivino_batch_prices(
 
     params = [("vintage_ids[]", str(v)) for v in vids]
     try:
-        async with _vivino_slot() as allowed:
-            if not allowed:
-                return {}, None
-            resp = await client.get(
-                "https://www.vivino.com/api/prices",
-                params=params,
-                timeout=16.0,
-                headers={
-                    "User-Agent": USER_AGENT,
-                    "Accept": "application/json",
-                    "Accept-Language": "en-US,en;q=0.9",
-                    "X-Requested-With": "XMLHttpRequest",
-                },
-            )
+        resp = await _vivino_get(
+            client,
+            "https://www.vivino.com/api/prices",
+            params=params,
+            timeout=16.0,
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/json",
+                "Accept-Language": "en-US,en;q=0.9",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+        )
+        if resp is None:
+            return {}, None
         if resp.status_code in (403, 429):
-            VIVINO_STATS[f"http_{resp.status_code}"] += 1
-            _pause_vivino()
             return {}, None
         if resp.status_code != 200:
             VIVINO_STATS[f"http_{resp.status_code}"] += 1
@@ -745,6 +822,12 @@ def select_api_median_price(
     """Pick pure overseas USD price from Stage 2 /api/prices rows (year, median_usd, price_usd).
 
     Returns (usd, basis, confidence, source_code). Prefers Vivino's official market median.
+
+    Vintage guard: only a row whose year equals the requested vintage is stored as that
+    vintage's price (``vivino_api_median`` / ``vivino_api_price``). Vivino's /api/prices can
+    answer a missing vintage with a neighbouring vintage's price; such rows are returned only
+    as an explicit low-confidence estimate labelled ``vivino_api_neighbor_estimate`` so they
+    are never mistaken for the exact bottle's market price.
     """
     valid_meds: list[tuple[int | None, float]] = []
     valid_prices: list[tuple[int | None, float]] = []
@@ -755,26 +838,46 @@ def select_api_median_price(
             valid_prices.append((yr, float(pr)))
 
     label_year = f"{target_vintage} 빈티지" if target_vintage else "NV"
-    if target_vintage is not None:
-        exact_med = next((m for y, m in valid_meds if y == target_vintage), None)
-    else:
-        exact_med = next((m for y, m in valid_meds if y is None or y == 0), None)
+
+    def _is_exact(year: int | None) -> bool:
+        if target_vintage is None:
+            return year is None or year == 0
+        return year == target_vintage
+
+    exact_med = next((m for y, m in valid_meds if _is_exact(y)), None)
     if exact_med:
         return round(exact_med, 2), f"비비노 {label_year} 공식 해외 중앙값", "high", "vivino_api_median"
 
     if valid_meds:
-        usd, basis, conf = _compute_robust_entries_usd(
+        usd, basis, _conf = _compute_robust_entries_usd(
             valid_meds, target_vintage, prefix="비비노 공식 해외 중앙값"
         )
         if usd:
-            return usd, basis, conf or "medium", "vivino_api_median"
+            return (
+                usd,
+                f"비비노 주변 빈티지 추정 ({label_year} 시세 없음) · {basis}",
+                "low",
+                "vivino_api_neighbor_estimate",
+            )
 
     if valid_prices:
-        usd, basis, conf = _compute_robust_entries_usd(
-            valid_prices, target_vintage, prefix="비비노"
-        )
-        if usd:
-            return usd, basis, conf, "vivino_api_price"
+        if any(_is_exact(y) for y, _ in valid_prices):
+            usd, basis, conf = _compute_robust_entries_usd(
+                valid_prices, target_vintage, prefix="비비노"
+            )
+            if usd:
+                return usd, basis, conf, "vivino_api_price"
+        else:
+            usd, basis, _conf = _compute_robust_entries_usd(
+                valid_prices, target_vintage, prefix="비비노"
+            )
+            if usd:
+                return (
+                    usd,
+                    f"비비노 주변 빈티지 추정 ({label_year} 시세 없음) · {basis}",
+                    "low",
+                    "vivino_api_neighbor_estimate",
+                )
 
     return None, "", None, None
 
@@ -799,17 +902,15 @@ async def fetch_vivino_enrichment(
 
     url = f"https://www.vivino.com/search/wines?q={quote_plus(search_q)}"
     try:
-        async with _vivino_slot() as allowed:
-            if not allowed:
-                return data, None
-            resp = await client.get(
-                url,
-                timeout=14.0,
-                headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
-            )
+        resp = await _vivino_get(
+            client,
+            url,
+            timeout=14.0,
+            headers={"User-Agent": USER_AGENT, "Accept-Language": "en-US,en;q=0.9"},
+        )
+        if resp is None:
+            return data, None
         if resp.status_code in (403, 429):
-            VIVINO_STATS[f"http_{resp.status_code}"] += 1
-            _pause_vivino()
             return data, None
         if resp.status_code != 200:
             VIVINO_STATS[f"http_{resp.status_code}"] += 1

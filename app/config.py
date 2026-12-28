@@ -42,6 +42,18 @@ ENRICH_SKIP_DOMESTIC = os.getenv("ENRICH_SKIP_DOMESTIC", "").lower() in ("1", "t
 VIVINO_MIN_INTERVAL = float(os.getenv("VIVINO_MIN_INTERVAL", "4.0"))
 VIVINO_PAUSE_MINUTES = int(os.getenv("VIVINO_PAUSE_MINUTES", "60"))
 VIVINO_PRICE_BATCH_SIZE = int(os.getenv("VIVINO_PRICE_BATCH_SIZE", "35"))
+# A single 403/429 from Vivino's WAF is often a transient challenge for one request, not a
+# reason to abort a whole run: back off and retry, and only pause the source after this many
+# consecutive refusals.
+VIVINO_REFUSAL_LIMIT = int(os.getenv("VIVINO_REFUSAL_LIMIT", "3"))
+VIVINO_REFUSAL_COOLDOWN_SECONDS = float(os.getenv("VIVINO_REFUSAL_COOLDOWN_SECONDS", "20"))
+
+# iDealwine EU auction price estimate fallback (auction results, NOT retail). Only used for
+# high-value collector/old-vintage wines that have no Vivino price; never for the 10-20만원
+# everyday target (see app/services/idealwine.py).
+IDEALWINE_MIN_INTERVAL = float(os.getenv("IDEALWINE_MIN_INTERVAL", "2.0"))
+IDEALWINE_PAUSE_MINUTES = int(os.getenv("IDEALWINE_PAUSE_MINUTES", "180"))
+IDEALWINE_MIN_LANDED_KRW = int(os.getenv("IDEALWINE_MIN_LANDED_KRW", "500000"))
 
 # Security: token required for state-changing API calls (unset = private network only)
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()

@@ -259,8 +259,9 @@ def test_select_api_median_price_preference_and_fallbacks():
     assert conf == "high"
     assert src == "vivino_api_median"
 
-    # Neighbor median wins over exact vintage merchant price when exact median is absent
-    usd2, _, conf2, src2 = select_api_median_price(
+    # Without the exact vintage median, a neighbour median is only a LOW-confidence
+    # estimate explicitly labelled as such — never a "vivino_api_median" for this vintage.
+    usd2, basis2, conf2, src2 = select_api_median_price(
         [
             (2016, 85.0, None),
             (2017, 90.0, None),
@@ -270,8 +271,9 @@ def test_select_api_median_price_preference_and_fallbacks():
         target_vintage=2018,
     )
     assert usd2 == 90.0
-    assert conf2 in ("high", "medium")
-    assert src2 == "vivino_api_median"
+    assert conf2 == "low"
+    assert src2 == "vivino_api_neighbor_estimate"
+    assert "추정" in basis2 and "2018" in basis2
 
     # Merchant price fallback when no median exists and tiny (<$5) junk ignored
     usd3, _, _, src3 = select_api_median_price(
